@@ -1,0 +1,38 @@
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from granthub.db import connect, migrate
+from granthub.repository import insert, add_request_item_role
+
+def load(conn):
+    ou1=insert(conn,'organization_units',id='ou-alpha-root',code='ALPHA',name='Alpha HQ',company='Alpha SpA',valid_from='2026-01-01')
+    ou2=insert(conn,'organization_units',id='ou-alpha-it',code='ALPHA-IT',name='Alpha IT',parent_id=ou1,company='Alpha SpA',valid_from='2026-01-01')
+    ou3=insert(conn,'organization_units',id='ou-beta-root',code='BETA',name='Beta HQ',company='Beta Srl',valid_from='2026-01-01')
+    emps=[]
+    for i in range(1,6):
+        emps.append(insert(conn,'employee_profiles',id=f'emp-{i}',source_system_id=f'SYNTH-SRC-{i}',employee_number=f'SYN{i:03}',first_name=f'Synthetic{i}',last_name='Employee',tax_code_protected=f'HASHED-SYN-{i}',corporate_username=f'syn{i}',corporate_email=f'syn{i}@example.invalid',company='Alpha SpA' if i<4 else 'Beta Srl',relationship_type='EMPLOYEE',relationship_status='ACTIVE',relationship_start_date='2026-01-01',primary_organization_unit_id=ou2 if i<4 else ou3))
+    users=[insert(conn,'users',id=f'user-{i}',username=f'syn-user-{i}',email=f'user{i}@example.invalid',account_status='ACTIVE',employee_profile_id=emps[i-1]) for i in range(1,4)]
+    apps=[]
+    for code,name,mode in [('ERP','Synthetic ERP','MIXED'),('CRM','Synthetic CRM','AUTOMATIC'),('DWH','Synthetic DWH','MANUAL')]:
+        app=insert(conn,'applications',id=f'app-{code.lower()}',code=code,name=name,criticality_level='MEDIUM',status='ACTIVE',provisioning_mode=mode)
+        apps.append(app)
+        for r in ['READ','ADMIN']:
+            insert(conn,'application_roles',id=f'role-{code.lower()}-{r.lower()}',application_id=app,code=r,name=f'{name} {r}',privilege_level='HIGH' if r=='ADMIN' else 'LOW')
+    insert(conn,'application_form_fields',id='field-erp-reason',application_id=apps[0],field_key='businessReason',label='Business reason',field_type='TEXTAREA',is_required=1)
+    insert(conn,'application_form_fields',id='field-crm-region',application_id=apps[1],field_key='region',label='Region',field_type='SELECT',options_json='{"values":["EU","US"]}')
+    p1=insert(conn,'data_processing_purposes',id='purpose-ops',code='OPS',name='Operations',status='ACTIVE',valid_from='2026-01-01')
+    insert(conn,'data_processing_purposes',id='purpose-report',code='REPORT',name='Reporting',status='ACTIVE',valid_from='2026-01-01')
+    draft=insert(conn,'access_requests',id='req-draft',request_number='GRH-2026-0001',request_type='GRANT',requester_user_id=users[0],target_employee_id=emps[0],status='DRAFT',origin_channel='MANUAL',drafted_at='2026-07-10T00:00:00Z')
+    sub=insert(conn,'access_requests',id='req-submitted',request_number='GRH-2026-0002',request_type='GRANT',requester_user_id=users[1],target_employee_id=emps[2],status='SUBMITTED',origin_channel='MANUAL',drafted_at='2026-07-10T00:00:00Z',submitted_at='2026-07-10T01:00:00Z')
+    item1=insert(conn,'access_request_items',id='item-sub-erp',request_id=sub,application_id=apps[0],status='PENDING_APPROVAL',valid_from='2026-07-10',application_configuration_version=1,application_code_snapshot='ERP',application_name_snapshot='Synthetic ERP',planned_execution_mode='MIXED')
+    item2=insert(conn,'access_request_items',id='item-sub-crm',request_id=sub,application_id=apps[1],status='PENDING_TECHNICAL_EXECUTION',valid_from='2026-07-10',application_configuration_version=1,application_code_snapshot='CRM',application_name_snapshot='Synthetic CRM',planned_execution_mode='AUTOMATIC')
+    add_request_item_role(conn,item1,'role-erp-read'); add_request_item_role(conn,item1,'role-erp-admin'); add_request_item_role(conn,item2,'role-crm-read')
+    grant=insert(conn,'access_grants',id='grant-active',employee_profile_id=emps[2],application_id=apps[0],role_id='role-erp-read',organization_unit_id=ou2,purpose_id=p1,originating_item_id=item1,status='ACTIVE',activated_at='2026-07-10',provisioning_mode='MIXED',external_account_id='synthetic-ext-001')
+    rev_req=insert(conn,'access_requests',id='req-revoke',request_number='GRH-2026-0003',request_type='REVOKE',requester_user_id=users[0],target_employee_id=emps[2],status='SUBMITTED',origin_channel='MANUAL',submitted_at='2026-07-10T02:00:00Z')
+    rev_item=insert(conn,'access_request_items',id='item-revoke-erp',request_id=rev_req,application_id=apps[0],status='REVOCATION_PENDING',valid_from='2026-07-10',application_configuration_version=1,application_code_snapshot='ERP',application_name_snapshot='Synthetic ERP',planned_execution_mode='MIXED')
+    insert(conn,'access_revocations',id='rev-pending',access_grant_id=grant,revocation_item_id=rev_item,reason='Synthetic role change',origin='CHANGE_ROLE',status='PENDING',requested_at='2026-07-10')
+    conn.commit()
+
+if __name__ == '__main__':
+    import sys
+    conn=connect(sys.argv[1] if len(sys.argv)>1 else 'granthub_dev.sqlite3'); migrate(conn); load(conn); print('Synthetic development data loaded.')
