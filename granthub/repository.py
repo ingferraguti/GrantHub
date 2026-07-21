@@ -31,3 +31,39 @@ def submit_request(conn: sqlite3.Connection, request_id: str) -> None:
 
 def update_audit_log(conn: sqlite3.Connection, audit_id: str, **changes: Any) -> None:
     raise PermissionError("audit log is append-only through the application repository")
+
+def seed_security_catalog(conn: sqlite3.Connection) -> None:
+    roles={
+      'REQUESTER':['profile.read.self','access-request.create.self','access-request.read.self','access-request.update.draft','access-request.cancel'],
+      'REQUESTER_FOR_OTHERS':['access-request.create.others','access-request.read.scoped'],
+      'LINE_MANAGER':['profile.read.subordinates','access-request.read.scoped','access-request.create.others'],
+      'DATA_PROCESSING_MANAGER':['access-request.read.scoped','access-request.approve.processing'],
+      'APPLICATION_MANAGER':['access-request.read.scoped','access-request.approve.application','access-grant.read'],
+      'APPLICATION_TECHNICIAN':['technical-execution.read','technical-execution.assign.self','technical-execution.complete'],
+      'FUNCTIONAL_ADMIN':['application.configure','application-role.configure','workflow.configure'],
+      'TECHNICAL_ADMIN':['integration.configure','integration-job.read','system.administration'],
+      'AUDITOR':['audit.read','audit.export'],
+      'SECURITY_ADMIN':['user-role.manage','audit.read'],
+      'SYSTEM':['system.administration'],
+    }
+    cats={p:p.split('.')[0] for ps in roles.values() for p in ps}
+    for code,cat in cats.items():
+        conn.execute('INSERT OR IGNORE INTO permissions(id,code,description,category,is_active) VALUES (?,?,?,?,1)',(new_uuid(),code,code,cat))
+    for code,perms in roles.items():
+        conn.execute('INSERT OR IGNORE INTO system_roles(id,code,name,description,is_system_role,is_active) VALUES (?,?,?,?,?,1)',(new_uuid(),code,code.replace('_',' ').title(),f'GrantHub role {code}',1 if code=='SYSTEM' else 0))
+        role_id=conn.execute('select id from system_roles where code=?',(code,)).fetchone()[0]
+        for perm in perms:
+            pid=conn.execute('select id from permissions where code=?',(perm,)).fetchone()[0]
+            conn.execute('INSERT OR IGNORE INTO role_permissions(id,role_id,permission_id) VALUES (?,?,?)',(new_uuid(),role_id,pid))
+    conn.commit()
+
+def assign_role(conn: sqlite3.Connection, user_id: str, role_code: str, *, assigned_by_user_id: str|None=None, reason: str='synthetic', valid_from: str='2026-01-01', valid_to: str|None=None) -> str:
+    role=conn.execute('select id from system_roles where code=?',(role_code,)).fetchone()
+    if not role: raise ValueError('role not found')
+    return insert(conn,'user_role_assignments',user_id=user_id,role_id=role['id'],valid_from=valid_from,valid_to=valid_to,status='ACTIVE',assigned_by_user_id=assigned_by_user_id,assignment_reason=reason)
+
+def add_scope(conn: sqlite3.Connection, assignment_id: str, scope_type: str, *, entity_id: str|None=None, include_descendants: bool=False, valid_from: str='2026-01-01', valid_to: str|None=None) -> str:
+    role=conn.execute('select sr.code from user_role_assignments ura join system_roles sr on sr.id=ura.role_id where ura.id=?',(assignment_id,)).fetchone()
+    if scope_type=='GLOBAL' and (not role or role['code'] not in {'FUNCTIONAL_ADMIN','TECHNICAL_ADMIN','AUDITOR','SECURITY_ADMIN','SYSTEM'}):
+        raise PermissionError('GLOBAL scope is limited to administrative roles')
+    return insert(conn,'authorization_scopes',role_assignment_id=assignment_id,scope_type=scope_type,entity_id=entity_id,include_descendants=1 if include_descendants else 0,valid_from=valid_from,valid_to=valid_to,status='ACTIVE')

@@ -2,16 +2,17 @@ from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from granthub.db import connect, migrate
-from granthub.repository import insert, add_request_item_role
+from granthub.repository import insert, add_request_item_role, seed_security_catalog, assign_role, add_scope
 
 def load(conn):
+    seed_security_catalog(conn)
     ou1=insert(conn,'organization_units',id='ou-alpha-root',code='ALPHA',name='Alpha HQ',company='Alpha SpA',valid_from='2026-01-01')
     ou2=insert(conn,'organization_units',id='ou-alpha-it',code='ALPHA-IT',name='Alpha IT',parent_id=ou1,company='Alpha SpA',valid_from='2026-01-01')
     ou3=insert(conn,'organization_units',id='ou-beta-root',code='BETA',name='Beta HQ',company='Beta Srl',valid_from='2026-01-01')
     emps=[]
     for i in range(1,6):
         emps.append(insert(conn,'employee_profiles',id=f'emp-{i}',source_system_id=f'SYNTH-SRC-{i}',employee_number=f'SYN{i:03}',first_name=f'Synthetic{i}',last_name='Employee',tax_code_protected=f'HASHED-SYN-{i}',corporate_username=f'syn{i}',corporate_email=f'syn{i}@example.invalid',company='Alpha SpA' if i<4 else 'Beta Srl',relationship_type='EMPLOYEE',relationship_status='ACTIVE',relationship_start_date='2026-01-01',primary_organization_unit_id=ou2 if i<4 else ou3))
-    users=[insert(conn,'users',id=f'user-{i}',username=f'syn-user-{i}',email=f'user{i}@example.invalid',account_status='ACTIVE',employee_profile_id=emps[i-1]) for i in range(1,4)]
+    users=[insert(conn,'users',id=f'user-{i}',username=f'syn-user-{i}',email=f'user{i}@example.invalid',account_status='ACTIVE',employee_profile_id=emps[i-1],external_issuer='https://idp.example.invalid/realms/granthub',external_subject=f'syn-sub-{i}',display_name=f'Synthetic User {i}') for i in range(1,4)]
     apps=[]
     for code,name,mode in [('ERP','Synthetic ERP','MIXED'),('CRM','Synthetic CRM','AUTOMATIC'),('DWH','Synthetic DWH','MANUAL')]:
         app=insert(conn,'applications',id=f'app-{code.lower()}',code=code,name=name,criticality_level='MEDIUM',status='ACTIVE',provisioning_mode=mode)
@@ -31,6 +32,15 @@ def load(conn):
     rev_req=insert(conn,'access_requests',id='req-revoke',request_number='GRH-2026-0003',request_type='REVOKE',requester_user_id=users[0],target_employee_id=emps[2],status='SUBMITTED',origin_channel='MANUAL',submitted_at='2026-07-10T02:00:00Z')
     rev_item=insert(conn,'access_request_items',id='item-revoke-erp',request_id=rev_req,application_id=apps[0],status='REVOCATION_PENDING',valid_from='2026-07-10',application_configuration_version=1,application_code_snapshot='ERP',application_name_snapshot='Synthetic ERP',planned_execution_mode='MIXED')
     insert(conn,'access_revocations',id='rev-pending',access_grant_id=grant,revocation_item_id=rev_item,reason='Synthetic role change',origin='CHANGE_ROLE',status='PENDING',requested_at='2026-07-10')
+    # Security/RBAC synthetic assignments.
+    a_req=assign_role(conn,users[0],'REQUESTER',reason='development seed'); add_scope(conn,a_req,'SELF')
+    a_mgr=assign_role(conn,users[1],'APPLICATION_MANAGER',reason='development seed'); add_scope(conn,a_mgr,'APPLICATION',entity_id=apps[0])
+    a_tech=assign_role(conn,users[2],'APPLICATION_TECHNICIAN',reason='development seed'); add_scope(conn,a_tech,'APPLICATION',entity_id=apps[0]); add_scope(conn,a_tech,'APPLICATION',entity_id=apps[1])
+    func=insert(conn,'users',id='user-functional-admin',username='functional.admin',email='functional.admin@example.invalid',account_status='ACTIVE',external_issuer='https://idp.example.invalid/realms/granthub',external_subject='functional-admin')
+    aud=insert(conn,'users',id='user-auditor',username='auditor',email='auditor@example.invalid',account_status='ACTIVE',external_issuer='https://idp.example.invalid/realms/granthub',external_subject='auditor')
+    susp=insert(conn,'users',id='user-suspended',username='suspended',email='suspended@example.invalid',account_status='SUSPENDED',external_issuer='https://idp.example.invalid/realms/granthub',external_subject='suspended')
+    af=assign_role(conn,func,'FUNCTIONAL_ADMIN',reason='development seed'); add_scope(conn,af,'GLOBAL')
+    aa=assign_role(conn,aud,'AUDITOR',reason='development seed'); add_scope(conn,aa,'GLOBAL')
     conn.commit()
 
 if __name__ == '__main__':
