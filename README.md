@@ -1,69 +1,63 @@
 # GrantHub
-GrantHub is a centralized access governance platform for managing application access requests, approvals, provisioning, revocations, and audit trails across the entire access lifecycle.
 
-## Development database
+GrantHub è un prototipo di governo centralizzato delle abilitazioni applicative. Gestisce catalogo e form configurabili, richieste multi-applicativo, workflow approvativi, provisioning manuale/automatico simulato, grant effettivi, revoche, cessazioni, notifiche e audit append-only.
 
-GrantHub currently uses a minimal Python 3.12 + SQLite foundation for the first domain-model increment.
+Tutti i dati dimostrativi sono sintetici e usano il dominio riservato `example.invalid`.
 
-Create an empty development database and apply migrations:
+## Avvio rapido
 
-```bash
-python - <<'PY'
-from granthub.db import connect, migrate
-conn = connect('granthub_dev.sqlite3')
-migrate(conn)
-print('Database migrated: granthub_dev.sqlite3')
-PY
+Requisiti: Python 3.12+ e Node.js 20.19+.
+
+```powershell
+python -m pip install -e ".[dev]"
+python scripts/bootstrap_dev.py --reset
+python -m granthub.main
 ```
 
-Load synthetic development data, never intended for production:
+In un secondo terminale:
 
-```bash
-python seeds/dev_seed.py granthub_dev.sqlite3
+```powershell
+cd frontend
+npm install
+npm run dev
 ```
 
-Run tests:
+Aprire [http://localhost:5173](http://localhost:5173). La documentazione OpenAPI è disponibile su [http://localhost:8000/docs](http://localhost:8000/docs).
 
-```bash
-pytest -q
+La UI include un selettore di identità esclusivamente per lo sviluppo. Permette di provare i profili richiedente, responsabile privacy, responsabile applicativo, tecnico, responsabile gerarchico, amministratore funzionale/tecnico e auditor. L'header `X-GrantHub-User` che lo supporta viene disabilitato quando `GRANTHUB_ENV=production`.
+
+## Scenario dimostrativo consigliato
+
+1. Come **Utente sintetico 1**, creare una richiesta per “ERP sintetico”, selezionando il ruolo READ, l'unità Alpha IT, la finalità Operations e compilando la motivazione.
+2. Come **Utente sintetico 4**, approvare il passaggio privacy.
+3. Come **Utente sintetico 2**, approvare il passaggio applicativo.
+4. Come **Utente sintetico 3**, confermare la verifica tecnica del provisioning misto.
+5. Consultare il grant attivo, poi revocarlo come **Utente sintetico 5** e completare la revoca come tecnico.
+6. Come auditor, verificare ed esportare la sequenza completa degli eventi.
+
+Il CRM dimostra il provisioning automatico; il Data Warehouse dimostra firma simulata ed esecuzione manuale.
+
+## Verifiche
+
+```powershell
+python -m pytest -q
+cd frontend
+npm run build
 ```
 
-## Authentication and authorization foundation
+I test backend coprono modello dati, autenticazione/RBAC/ABAC, configurazione versionata, approvazioni, restituzione per integrazione, firma simulata, provisioning manuale/automatico, revoche, job cessazioni e audit.
 
-GrantHub separates the external authenticated identity from the internal `users` account, the linked `employee_profiles` record, GrantHub `system_roles`, atomic `permissions`, and ABAC `authorization_scopes`.
+## Architettura
 
-Configuration is provided through environment variables; copy `.env.example` and inject real secrets only through your runtime or secret manager. Key settings include:
+- `granthub/web.py`: API REST FastAPI sotto `/api/v1`, errori uniformi e correlation ID.
+- `granthub/services.py`: servizi di catalogo e ciclo di vita, transizioni e controlli autorizzativi.
+- `granthub/adapters.py`: directory, provisioning, firma, notifiche e storage allegati sostituibili.
+- `migrations/`: schema SQLite ordinato e versionato.
+- `frontend/`: SPA React/TypeScript/Vite in italiano.
+- `seeds/dev_seed.py`: persone, applicativi e ruoli esclusivamente sintetici.
 
-* `GRANTHUB_OIDC_ISSUER`, `GRANTHUB_OIDC_AUDIENCE`, `GRANTHUB_OIDC_CLIENT_ID`
-* `GRANTHUB_OIDC_REDIRECT_URI`, `GRANTHUB_OIDC_LOGOUT_URI`, `GRANTHUB_OIDC_SCOPE`
-* `GRANTHUB_OIDC_USERNAME_CLAIM`, `GRANTHUB_OIDC_EMAIL_CLAIM`, `GRANTHUB_OIDC_EMPLOYEE_ID_CLAIM`
-* `GRANTHUB_CLOCK_SKEW_SECONDS`, `GRANTHUB_SESSION_DURATION_SECONDS`
-* `GRANTHUB_ALLOW_AUTO_PROVISION`, `GRANTHUB_ALLOW_LIMITED_ACCOUNT_WITHOUT_PROFILE`
-* `GRANTHUB_LOCAL_AUTH_ENABLED=false` by default; do not enable in production.
+Le decisioni e i limiti del prototipo sono descritti in [docs/architecture/prototype.md](docs/architecture/prototype.md).
 
-The intended enterprise Identity Provider integration is provider-neutral OpenID Connect Authorization Code Flow with PKCE. The current Python foundation validates signed synthetic HS256 JWTs in tests and keeps provider-specific callback/session controllers for a later web increment.
+## Limiti intenzionali
 
-Apply all migrations:
-
-```bash
-python - <<'PY'
-from granthub.db import connect, migrate
-conn = connect('granthub_dev.sqlite3')
-migrate(conn)
-print('Database migrated: granthub_dev.sqlite3')
-PY
-```
-
-Load development-only seed data, including the security catalog and synthetic scoped users:
-
-```bash
-python seeds/dev_seed.py granthub_dev.sqlite3
-```
-
-Run tests:
-
-```bash
-pytest -q
-```
-
-Architecture details are documented in `docs/architecture/authentication-authorization.md`.
+OIDC aziendale, email, ticketing, firma qualificata, IAM/LDAP/AD e antivirus sono simulati dietro adapter. SQLite, storage locale e job avviati dall'amministratore sono adatti al prototipo, non a una messa in produzione. Prima dell'industrializzazione sono previsti PostgreSQL, object storage, secret manager, scheduler, osservabilità e verifiche formali GDPR/sicurezza.

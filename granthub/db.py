@@ -6,9 +6,13 @@ ROOT = Path(__file__).resolve().parents[1]
 MIGRATIONS = ROOT / "migrations"
 
 def connect(path: str = ":memory:") -> sqlite3.Connection:
-    conn = sqlite3.connect(path)
+    # FastAPI may create and consume synchronous dependencies on different
+    # worker threads during the same request. Connections remain request-local,
+    # but must be allowed to move between those workers.
+    conn = sqlite3.connect(path, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 5000")
     return conn
 
 def migrate(conn: sqlite3.Connection) -> None:

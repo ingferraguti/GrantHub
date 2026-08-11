@@ -1,0 +1,319 @@
+from __future__ import annotations
+
+import os
+import sqlite3
+import uuid
+from pathlib import Path
+from typing import Annotated, Any
+
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from granthub.adapters import LocalAttachmentStorageAdapter
+from granthub.db import connect, migrate
+from granthub.repository import insert, seed_security_catalog
+from granthub.security import AuthError, AuthorizationService, authenticate_bearer
+from granthub.services import CatalogService, DomainError, LifecycleAdapters, LifecycleService, functional_audit
+
+
+class RoleInput(BaseModel):
+    code: str
+    name: str
+    description: str | None = None
+    privilege_level: str = "LOW"
+    max_duration_days: int | None = None
+
+
+class FormFieldInput(BaseModel):
+    key: str
+    label: str
+    type: str = "TEXT"
+    required: bool = False
+    read_only: bool = False
+    help_text: str | None = None
+    options: dict = Field(default_factory=dict)
+    validation: dict = Field(default_factory=dict)
+    visibility: dict = Field(default_factory=dict)
+    data_source: str | None = None
+
+
+class ApplicationInput(BaseModel):
+    code: str
+    name: str
+    description: str | None = None
+    category: str | None = None
+    criticality_level: str = "MEDIUM"
+    status: str = "ACTIVE"
+    provisioning_mode: str = "MANUAL"
+    requires_data_owner_validation: bool = False
+    requires_application_owner_validation: bool = False
+    requires_digital_signature: bool = False
+    allows_temporary_grants: bool = False
+    integration_key: str | None = None
+    roles: list[RoleInput] = Field(default_factory=list)
+    fields: list[FormFieldInput] = Field(default_factory=list)
+    workflow: list[dict] | None = None
+
+
+class RequestItemInput(BaseModel):
+    application_id: str
+    role_ids: list[str]
+    organization_unit_ids: list[str] = Field(default_factory=list)
+    purpose_ids: list[str] = Field(default_factory=list)
+    specific_reason: str | None = None
+    valid_from: str | None = None
+    expires_at: str | None = None
+    answers: dict[str, Any] = Field(default_factory=dict)
+
+
+class RequestInput(BaseModel):
+    target_employee_id: str | None = None
+    general_reason: str | None = None
+    items: list[RequestItemInput]
+    submit: bool = False
+
+
+class ApprovalDecision(BaseModel):
+    decision: str
+    note: str | None = None
+    expected_item_version: int
+
+
+class ItemResubmission(BaseModel):
+    answers: dict[str, Any]
+    expected_item_version: int
+
+
+class ExecutionCompletion(BaseModel):
+    success: bool
+    notes: str | None = None
+
+
+class RetryInput(BaseModel):
+    fallback_to_manual: bool = False
+
+
+class RevocationInput(BaseModel):
+    reason: str
+
+
+def create_app(*, db_path: str | None = None, adapters: LifecycleAdapters | None = None) -> FastAPI:
+    database = db_path or os.getenv("GRANTHUB_DB_PATH", "granthub_dev.sqlite3")
+    shared_adapters = adapters or LifecycleAdapters()
+    attachment_storage = LocalAttachmentStorageAdapter(os.getenv("GRANTHUB_ATTACHMENT_PATH", ".granthub-attachments"))
+
+    bootstrap = connect(database)
+    migrate(bootstrap)
+    seed_security_catalog(bootstrap)
+    bootstrap.close()
+
+    app = FastAPI(
+        title="GrantHub API",
+        version="0.2.0",
+        description="API del prototipo per il governo delle abilitazioni applicative.",
+    )
+    app.state.db_path = database
+    app.state.adapters = shared_adapters
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[origin.strip() for origin in os.getenv("GRANTHUB_CORS_ORIGINS", "http://localhost:5173").split(",")],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=["X-Correlation-ID"],
+    )
+
+    @app.middleware("http")
+    async def correlation_middleware(request: Request, call_next):
+        correlation_id = request.headers.get("X-Correlation-ID") or str(uuid.uuid4())
+        request.state.correlation_id = correlation_id
+        response = await call_next(request)
+        response.headers["X-Correlation-ID"] = correlation_id
+        return response
+
+    @app.exception_handler(DomainError)
+    async def domain_error_handler(request: Request, exc: DomainError):
+        return JSONResponse(status_code=exc.status_code, content={"code": exc.code, "message": str(exc), "correlation_id": request.state.correlation_id})
+
+    @app.exception_handler(sqlite3.IntegrityError)
+    async def integrity_error_handler(request: Request, exc: sqlite3.IntegrityError):
+        return JSONResponse(status_code=409, content={"code": "DATA_CONFLICT", "message": "Operazione non completata per un conflitto sui dati.", "correlation_id": request.state.correlation_id})
+
+    def get_conn():
+        conn = connect(app.state.db_path)
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def actor(
+        conn=Depends(get_conn),
+        authorization: Annotated[str | None, Header()] = None,
+        x_granthub_user: Annotated[str | None, Header()] = None,
+    ):
+        if authorization and authorization.startswith("Bearer "):
+            try:
+                return authenticate_bearer(conn, authorization[7:])
+            except AuthError as exc:
+                raise HTTPException(status_code=401, detail={"code": "UNAUTHORIZED", "message": "Identità non valida."}) from exc
+        if x_granthub_user and os.getenv("GRANTHUB_ENV", "development") != "production":
+            user = conn.execute("SELECT * FROM users WHERE id=? AND account_status='ACTIVE' AND is_interactive_login_allowed=1", (x_granthub_user,)).fetchone()
+            if user:
+                return user
+        raise HTTPException(status_code=401, detail={"code": "UNAUTHORIZED", "message": "Autenticazione richiesta."})
+
+    def lifecycle(conn=Depends(get_conn)) -> LifecycleService:
+        return LifecycleService(conn, app.state.adapters)
+
+    @app.get("/health", tags=["system"])
+    def health():
+        return {"status": "ok", "service": "granthub", "version": app.version}
+
+    @app.get("/api/v1/dev/identities", tags=["development"])
+    def development_identities(conn=Depends(get_conn)):
+        if os.getenv("GRANTHUB_ENV", "development") == "production":
+            raise HTTPException(status_code=404)
+        return [dict(row) for row in conn.execute(
+            """SELECT u.id,u.username,COALESCE(u.display_name,u.username) display_name,u.email,group_concat(DISTINCT sr.code) roles
+               FROM users u LEFT JOIN user_role_assignments ura ON ura.user_id=u.id AND ura.status='ACTIVE'
+               LEFT JOIN system_roles sr ON sr.id=ura.role_id
+               WHERE u.account_status='ACTIVE' AND u.is_interactive_login_allowed=1
+               GROUP BY u.id ORDER BY u.display_name,u.username"""
+        )]
+
+    @app.get("/api/v1/me", tags=["identity"])
+    def me(current=Depends(actor), conn=Depends(get_conn)):
+        authz = AuthorizationService(conn)
+        return {"id": current["id"], "username": current["username"], "display_name": current["display_name"] or current["username"], "email": current["email"], "employee_profile_id": current["employee_profile_id"], "permissions": authz.permissions(current["id"]), "scopes": [{"type": s["scope_type"], "entity_id": s["entity_id"], "role": s["role_code"]} for s in authz.scopes(current["id"])]}
+
+    @app.get("/api/v1/dashboard", tags=["dashboard"])
+    def dashboard(current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return svc.dashboard(current["id"])
+
+    @app.get("/api/v1/applications", tags=["applications"])
+    def applications(include_inactive: bool = False, current=Depends(actor), conn=Depends(get_conn)):
+        return CatalogService(conn).list_applications(current["id"], include_inactive=include_inactive)
+
+    @app.get("/api/v1/applications/{application_id}", tags=["applications"])
+    def application(application_id: str, current=Depends(actor), conn=Depends(get_conn)):
+        return CatalogService(conn).get_application(current["id"], application_id)
+
+    @app.post("/api/v1/applications", status_code=201, tags=["applications"])
+    def create_application(payload: ApplicationInput, request: Request, current=Depends(actor), conn=Depends(get_conn)):
+        return CatalogService(conn).create_application(current["id"], payload.model_dump(), correlation_id=request.state.correlation_id)
+
+    @app.put("/api/v1/applications/{application_id}/configuration", tags=["applications"])
+    def publish_application(application_id: str, payload: ApplicationInput, request: Request, expected_version: int = Query(..., ge=1), current=Depends(actor), conn=Depends(get_conn)):
+        return CatalogService(conn).publish_configuration(current["id"], application_id, payload.model_dump(), expected_version=expected_version, correlation_id=request.state.correlation_id)
+
+    @app.get("/api/v1/employees", tags=["employees"])
+    def employees(q: str = "", current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return svc.employees(current["id"], q)
+
+    @app.get("/api/v1/reference-data", tags=["applications"])
+    def reference_data(current=Depends(actor), conn=Depends(get_conn)):
+        if not AuthorizationService(conn).has_permission(current["id"], "application.read"):
+            raise HTTPException(status_code=403)
+        return {
+            "organization_units": [dict(r) for r in conn.execute("SELECT id,code,name,company,parent_id FROM organization_units WHERE is_active=1 ORDER BY name")],
+            "purposes": [dict(r) for r in conn.execute("SELECT id,code,name,description FROM data_processing_purposes WHERE status='ACTIVE' ORDER BY name")],
+        }
+
+    @app.post("/api/v1/requests", status_code=201, tags=["requests"])
+    def create_request(payload: RequestInput, request: Request, current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return svc.create_request(current["id"], payload.model_dump(), correlation_id=request.state.correlation_id)
+
+    @app.post("/api/v1/requests/{request_id}/submit", tags=["requests"])
+    def submit_request(request_id: str, request: Request, expected_version: int = Query(..., ge=1), current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return svc.submit_request(current["id"], request_id, expected_version=expected_version, correlation_id=request.state.correlation_id)
+
+    @app.get("/api/v1/requests", tags=["requests"])
+    def requests(current=Depends(actor), svc: LifecycleService = Depends(lifecycle), status: str | None = None, application_id: str | None = None, q: str = "", date_from: str | None = None, date_to: str | None = None, page: int = Query(1, ge=1), page_size: int = Query(25, ge=1, le=100)):
+        return svc.list_requests(current["id"], status=status, application_id=application_id, query=q, date_from=date_from, date_to=date_to, page=page, page_size=page_size)
+
+    @app.get("/api/v1/requests/{request_id}", tags=["requests"])
+    def request_detail(request_id: str, current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return svc.request_detail(current["id"], request_id)
+
+    @app.post("/api/v1/request-items/{item_id}/resubmit", tags=["requests"])
+    def resubmit_item(item_id: str, payload: ItemResubmission, request: Request, current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return svc.resubmit_item(current["id"], item_id, answers=payload.answers, expected_item_version=payload.expected_item_version, correlation_id=request.state.correlation_id)
+
+    @app.get("/api/v1/approvals", tags=["approvals"])
+    def approvals(current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return svc.approval_queue(current["id"])
+
+    @app.post("/api/v1/approvals/{step_id}/decision", tags=["approvals"])
+    def decide(step_id: str, payload: ApprovalDecision, request: Request, current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return svc.decide_approval(current["id"], step_id, decision=payload.decision, note=payload.note, expected_item_version=payload.expected_item_version, correlation_id=request.state.correlation_id)
+
+    @app.get("/api/v1/technical-executions", tags=["technical-executions"])
+    def technical_executions(current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return svc.technical_queue(current["id"])
+
+    @app.post("/api/v1/technical-executions/{execution_id}/take", tags=["technical-executions"])
+    def take_execution(execution_id: str, request: Request, current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return svc.take_execution(current["id"], execution_id, correlation_id=request.state.correlation_id)
+
+    @app.post("/api/v1/technical-executions/{execution_id}/complete", tags=["technical-executions"])
+    def complete_execution(execution_id: str, payload: ExecutionCompletion, request: Request, current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return svc.complete_execution(current["id"], execution_id, success=payload.success, notes=payload.notes, correlation_id=request.state.correlation_id)
+
+    @app.post("/api/v1/technical-executions/{execution_id}/retry", tags=["technical-executions"])
+    def retry_execution(execution_id: str, payload: RetryInput, request: Request, current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return svc.retry_automatic_execution(current["id"], execution_id, fallback_to_manual=payload.fallback_to_manual, correlation_id=request.state.correlation_id)
+
+    @app.get("/api/v1/grants", tags=["grants"])
+    def grants(status: str | None = None, employee_id: str | None = None, application_id: str | None = None, current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return svc.list_grants(current["id"], status=status, employee_id=employee_id, application_id=application_id)
+
+    @app.post("/api/v1/grants/{grant_id}/revocations", status_code=201, tags=["revocations"])
+    def revoke(grant_id: str, payload: RevocationInput, request: Request, current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return svc.revoke_grant(current["id"], grant_id, reason=payload.reason, correlation_id=request.state.correlation_id)
+
+    @app.post("/api/v1/jobs/terminations", tags=["jobs"])
+    def termination_job(request: Request, current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return svc.run_termination_job(current["id"], correlation_id=request.state.correlation_id)
+
+    @app.post("/api/v1/jobs/expirations", tags=["jobs"])
+    def expiration_job(request: Request, current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return svc.run_expiration_job(current["id"], correlation_id=request.state.correlation_id)
+
+    @app.get("/api/v1/notifications", tags=["notifications"])
+    def notifications(unread_only: bool = False, current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return svc.notifications(current["id"], unread_only=unread_only)
+
+    @app.post("/api/v1/notifications/{notification_id}/read", status_code=204, tags=["notifications"])
+    def read_notification(notification_id: str, current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        svc.mark_notification_read(current["id"], notification_id)
+        return Response(status_code=204)
+
+    @app.post("/api/v1/requests/{request_id}/attachments", status_code=201, tags=["attachments"])
+    def upload_attachment(request_id: str, request: Request, filename: str, content: Annotated[bytes, Body(media_type="application/octet-stream")], current=Depends(actor), conn=Depends(get_conn)):
+        svc = LifecycleService(conn, app.state.adapters)
+        svc.request_detail(current["id"], request_id, audit_read=False)
+        stored = attachment_storage.store(content=content, filename=filename, content_type=request.headers.get("content-type"))
+        attachment_id = insert(conn, "attachments", owner_entity_type="AccessRequest", owner_entity_id=request_id, original_file_name_sanitized=stored["safe_name"], storage_key=stored["storage_key"], declared_mime_type=request.headers.get("content-type"), detected_mime_type=stored["detected_mime_type"], size_bytes=stored["size_bytes"], content_hash=stored["content_hash"], uploaded_by_user_id=current["id"], antivirus_scan_status=stored["antivirus_scan_status"], sensitivity_level="INTERNAL")
+        functional_audit(conn, "ATTACHMENT_UPLOADED", "Attachment", attachment_id, actor_id=current["id"], correlation_id=request.state.correlation_id)
+        conn.commit()
+        return {"id": attachment_id, "filename": stored["safe_name"], "size": stored["size_bytes"], "scan_status": stored["antivirus_scan_status"]}
+
+    @app.get("/api/v1/audit", tags=["audit"])
+    def audit(q: str = "", outcome: str | None = None, current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return svc.audit_logs(current["id"], query=q, outcome=outcome)
+
+    @app.get("/api/v1/audit/export", response_class=PlainTextResponse, tags=["audit"])
+    def audit_export(current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return PlainTextResponse(svc.audit_csv(current["id"]), media_type="text/csv", headers={"Content-Disposition": "attachment; filename=granthub-audit.csv"})
+
+    @app.get("/api/v1/reports/summary", tags=["reports"])
+    def reports(current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return svc.report_summary(current["id"])
+
+    frontend_dist = Path(__file__).resolve().parents[1] / "frontend" / "dist"
+    if frontend_dist.exists():
+        app.mount("/", StaticFiles(directory=frontend_dist, html=True), name="frontend")
+    return app

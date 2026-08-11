@@ -1,0 +1,47 @@
+export type Identity = { id: string; username: string; display_name?: string; email: string; roles?: string }
+export type Me = Identity & { employee_profile_id?: string; permissions: string[]; scopes: Array<{type:string;entity_id?:string;role:string}> }
+export type Application = {
+  id:string; code:string; name:string; description?:string; status:string; provisioning_mode:string; criticality_level:string;
+  configuration_version:number; requires_data_owner_validation:boolean; requires_application_owner_validation:boolean;
+  requires_digital_signature:boolean; allows_temporary_grants:boolean; roles?:Array<Record<string,unknown>>;
+  fields?:Array<Record<string,unknown>>; workflow?:Record<string,unknown>; field_count?:number; role_count?:number
+}
+
+const API = import.meta.env.VITE_API_URL || ''
+
+export class ApiError extends Error {
+  constructor(public status:number, public code:string, message:string) { super(message) }
+}
+
+export class ApiClient {
+  constructor(public userId:string) {}
+  async request<T>(path:string, options:RequestInit={}):Promise<T> {
+    const headers=new Headers(options.headers)
+    headers.set('Content-Type','application/json')
+    headers.set('X-GrantHub-User',this.userId)
+    const response = await fetch(`${API}${path}`, {
+      ...options,
+      headers
+    })
+    if (!response.ok) {
+      const payload = await response.json().catch(()=>({message:`Errore HTTP ${response.status}`}))
+      throw new ApiError(response.status, payload.code || payload.detail?.code || 'ERROR', payload.message || payload.detail?.message || 'Operazione non riuscita')
+    }
+    if (response.status===204) return undefined as T
+    return response.json()
+  }
+  get<T>(path:string){return this.request<T>(path)}
+  post<T>(path:string,data:unknown={}){return this.request<T>(path,{method:'POST',body:JSON.stringify(data)})}
+  put<T>(path:string,data:unknown){return this.request<T>(path,{method:'PUT',body:JSON.stringify(data)})}
+  async download(path:string,filename:string){
+    const response=await fetch(`${API}${path}`,{headers:{'X-GrantHub-User':this.userId}})
+    if(!response.ok)throw new ApiError(response.status,'DOWNLOAD_ERROR','Download non riuscito')
+    const url=URL.createObjectURL(await response.blob());const link=document.createElement('a');link.href=url;link.download=filename;link.click();URL.revokeObjectURL(url)
+  }
+}
+
+export async function devIdentities():Promise<Identity[]> {
+  const response=await fetch(`${API}/api/v1/dev/identities`)
+  if(!response.ok) throw new Error('Impossibile caricare le identità dimostrative')
+  return response.json()
+}

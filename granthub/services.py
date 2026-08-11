@@ -1,0 +1,1088 @@
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+import sqlite3
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from itertools import product
+from typing import Any
+
+from granthub.adapters import (
+    DatabaseNotificationAdapter,
+    SimulatedProvisioningAdapter,
+    SimulatedSignatureAdapter,
+    SyntheticDirectoryAdapter,
+)
+from granthub.repository import add_request_item_role, insert, new_uuid
+from granthub.security import AuthorizationService
+
+
+class DomainError(Exception):
+    status_code = 400
+    code = "DOMAIN_ERROR"
+
+
+class NotFoundError(DomainError):
+    status_code = 404
+    code = "NOT_FOUND"
+
+
+class ForbiddenError(DomainError):
+    status_code = 403
+    code = "ACCESS_DENIED"
+
+
+class ConflictError(DomainError):
+    status_code = 409
+    code = "CONFLICT"
+
+
+class ValidationError(DomainError):
+    status_code = 422
+    code = "VALIDATION_ERROR"
+
+
+def utcnow() -> str:
+    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def today() -> str:
+    return date.today().isoformat()
+
+
+def json_value(value: Any, default: Any) -> Any:
+    if value is None:
+        return default
+    if isinstance(value, (dict, list)):
+        return value
+    try:
+        return json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        return default
+
+
+def row_dict(row) -> dict | None:
+    return dict(row) if row else None
+
+
+def functional_audit(conn, action: str, entity_type: str, entity_id: str, *, actor_id: str | None, correlation_id: str | None = None, outcome: str = "SUCCESS", reason: str | None = None, metadata: dict | None = None) -> str:
+    return insert(
+        conn,
+        "audit_logs",
+        actor_id=actor_id,
+        actor_type="USER" if actor_id else "SYSTEM",
+        action=action,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        correlation_id=correlation_id,
+        outcome=outcome,
+        reason=reason,
+        audit_kind="FUNCTIONAL",
+        metadata_json=metadata or {},
+    )
+
+
+def _require_permission(conn, user_id: str, permission: str, resource: dict | None = None) -> None:
+    authz = AuthorizationService(conn)
+    allowed = authz.can(user_id, permission, resource) if resource else authz.has_permission(user_id, permission)
+    if not allowed:
+        raise ForbiddenError("Non sei autorizzato a eseguire questa operazione.")
+
+
+class CatalogService:
+    def __init__(self, conn) -> None:
+        self.conn = conn
+
+    def list_applications(self, user_id: str, *, include_inactive: bool = False) -> list[dict]:
+        _require_permission(self.conn, user_id, "application.read")
+        where = "" if include_inactive else "WHERE a.status='ACTIVE'"
+        rows = self.conn.execute(
+            f"""
+            SELECT a.*,
+              (SELECT count(*) FROM application_roles r WHERE r.application_id=a.id AND r.is_active=1) role_count,
+              (SELECT count(*) FROM application_form_fields f WHERE f.application_id=a.id AND f.is_active=1 AND f.configuration_version=a.configuration_version) field_count
+            FROM applications a {where} ORDER BY a.name
+            """
+        ).fetchall()
+        return [self._application_payload(row) for row in rows]
+
+    def get_application(self, user_id: str, application_id: str) -> dict:
+        _require_permission(self.conn, user_id, "application.read")
+        row = self.conn.execute("SELECT * FROM applications WHERE id=?", (application_id,)).fetchone()
+        if not row:
+            raise NotFoundError("Applicativo non trovato.")
+        return self._application_payload(row, full=True)
+
+    def create_application(self, user_id: str, data: dict, *, correlation_id: str | None = None) -> dict:
+        _require_permission(self.conn, user_id, "application.configure")
+        code = data["code"].strip().upper()
+        if self.conn.execute("SELECT 1 FROM applications WHERE code=?", (code,)).fetchone():
+            raise ConflictError("Esiste già un applicativo con questo codice.")
+        app_id = insert(
+            self.conn,
+            "applications",
+            code=code,
+            name=data["name"].strip(),
+            description=data.get("description"),
+            category=data.get("category"),
+            criticality_level=data.get("criticality_level", "MEDIUM"),
+            status=data.get("status", "ACTIVE"),
+            provisioning_mode=data.get("provisioning_mode", "MANUAL"),
+            requires_data_owner_validation=int(bool(data.get("requires_data_owner_validation"))),
+            requires_application_owner_validation=int(bool(data.get("requires_application_owner_validation"))),
+            requires_digital_signature=int(bool(data.get("requires_digital_signature"))),
+            allows_temporary_grants=int(bool(data.get("allows_temporary_grants"))),
+            integration_key=data.get("integration_key"),
+        )
+        for order, role in enumerate(data.get("roles", [])):
+            insert(
+                self.conn,
+                "application_roles",
+                application_id=app_id,
+                code=role["code"].strip().upper(),
+                name=role["name"].strip(),
+                description=role.get("description"),
+                privilege_level=role.get("privilege_level", "LOW"),
+                max_duration_days=role.get("max_duration_days"),
+                display_order=order,
+            )
+        for order, field in enumerate(data.get("fields", [])):
+            self._insert_field(app_id, 1, order, field)
+        workflow = data.get("workflow") or self._default_workflow(data)
+        self._create_workflow(app_id, code, data["name"], 1, workflow)
+        functional_audit(self.conn, "APPLICATION_CREATED", "Application", app_id, actor_id=user_id, correlation_id=correlation_id)
+        self.conn.commit()
+        return self.get_application(user_id, app_id)
+
+    def publish_configuration(self, user_id: str, application_id: str, data: dict, *, expected_version: int, correlation_id: str | None = None) -> dict:
+        _require_permission(self.conn, user_id, "application.configure")
+        current = self.conn.execute("SELECT * FROM applications WHERE id=?", (application_id,)).fetchone()
+        if not current:
+            raise NotFoundError("Applicativo non trovato.")
+        if current["configuration_version"] != expected_version:
+            raise ConflictError("La configurazione è stata modificata da un altro utente.")
+        version = expected_version + 1
+        changed = self.conn.execute(
+            """
+            UPDATE applications SET name=?, description=?, category=?, criticality_level=?, status=?,
+              provisioning_mode=?, requires_data_owner_validation=?, requires_application_owner_validation=?,
+              requires_digital_signature=?, allows_temporary_grants=?, integration_key=?,
+              configuration_version=?, updated_at=CURRENT_TIMESTAMP
+            WHERE id=? AND configuration_version=?
+            """,
+            (
+                data.get("name", current["name"]), data.get("description", current["description"]),
+                data.get("category", current["category"]), data.get("criticality_level", current["criticality_level"]),
+                data.get("status", current["status"]), data.get("provisioning_mode", current["provisioning_mode"]),
+                int(bool(data.get("requires_data_owner_validation", current["requires_data_owner_validation"]))),
+                int(bool(data.get("requires_application_owner_validation", current["requires_application_owner_validation"]))),
+                int(bool(data.get("requires_digital_signature", current["requires_digital_signature"]))),
+                int(bool(data.get("allows_temporary_grants", current["allows_temporary_grants"]))),
+                data.get("integration_key", current["integration_key"]), version, application_id, expected_version,
+            ),
+        ).rowcount
+        if not changed:
+            raise ConflictError("Conflitto di versione.")
+        for order, field in enumerate(data.get("fields", [])):
+            self._insert_field(application_id, version, order, field)
+        requested_roles = {role["code"].strip().upper(): role for role in data.get("roles", [])}
+        if requested_roles:
+            existing_roles = {row["code"]: row for row in self.conn.execute("SELECT * FROM application_roles WHERE application_id=?", (application_id,))}
+            for code, role in requested_roles.items():
+                if code in existing_roles:
+                    self.conn.execute(
+                        """UPDATE application_roles SET name=?,description=?,privilege_level=?,max_duration_days=?,
+                           display_order=?,configuration_version=?,is_active=1 WHERE id=?""",
+                        (role["name"], role.get("description"), role.get("privilege_level", "LOW"), role.get("max_duration_days"), list(requested_roles).index(code), version, existing_roles[code]["id"]),
+                    )
+                else:
+                    insert(self.conn, "application_roles", application_id=application_id, code=code, name=role["name"], description=role.get("description"), privilege_level=role.get("privilege_level", "LOW"), max_duration_days=role.get("max_duration_days"), display_order=list(requested_roles).index(code), configuration_version=version)
+            for code, role in existing_roles.items():
+                if code not in requested_roles:
+                    self.conn.execute("UPDATE application_roles SET is_active=0 WHERE id=?", (role["id"],))
+        self.conn.execute("UPDATE application_workflows SET is_active=0, valid_to=? WHERE application_id=? AND is_active=1", (utcnow(), application_id))
+        merged = dict(current) | data
+        self._create_workflow(application_id, current["code"], data.get("name", current["name"]), version, data.get("workflow") or self._default_workflow(merged))
+        functional_audit(self.conn, "APPLICATION_CONFIGURATION_PUBLISHED", "Application", application_id, actor_id=user_id, correlation_id=correlation_id, metadata={"version": version})
+        self.conn.commit()
+        return self.get_application(user_id, application_id)
+
+    def _insert_field(self, application_id: str, version: int, order: int, field: dict) -> None:
+        insert(
+            self.conn,
+            "application_form_fields",
+            application_id=application_id,
+            field_key=field["key"],
+            label=field["label"],
+            help_text=field.get("help_text"),
+            field_type=field.get("type", "TEXT"),
+            is_required=int(bool(field.get("required"))),
+            is_read_only=int(bool(field.get("read_only"))),
+            display_order=field.get("display_order", order),
+            options_json=field.get("options", {}),
+            validation_rules_json=field.get("validation", {}),
+            visibility_rules_json=field.get("visibility", {}),
+            data_source=field.get("data_source"),
+            configuration_version=version,
+        )
+
+    def _create_workflow(self, application_id: str, code: str, name: str, version: int, steps: list[dict]) -> str:
+        template_id = insert(
+            self.conn,
+            "workflow_templates",
+            code=f"{code}-ACCESS",
+            name=f"Workflow {name}",
+            description="Workflow configurato per il prototipo GrantHub",
+            configuration_version=version,
+            status="PUBLISHED",
+            published_at=utcnow(),
+        )
+        for order, step in enumerate(steps, 1):
+            insert(
+                self.conn,
+                "workflow_step_definitions",
+                workflow_template_id=template_id,
+                step_type=step["type"],
+                step_order=step.get("order", order),
+                approver_rule=step.get("approver_rule"),
+                is_required=int(step.get("required", True)),
+                configuration_json=step.get("configuration", {}),
+            )
+        insert(self.conn, "application_workflows", application_id=application_id, workflow_template_id=template_id, valid_from=utcnow())
+        return template_id
+
+    @staticmethod
+    def _default_workflow(data: dict) -> list[dict]:
+        steps = []
+        if data.get("requires_data_owner_validation"):
+            steps.append({"type": "DATA_PROCESSING_APPROVAL", "approver_rule": "PURPOSE_OR_ORG_SCOPE"})
+        if data.get("requires_application_owner_validation"):
+            steps.append({"type": "APPLICATION_APPROVAL", "approver_rule": "APPLICATION_SCOPE"})
+        if data.get("requires_digital_signature"):
+            steps.append({"type": "DIGITAL_SIGNATURE", "approver_rule": "REQUESTER"})
+        steps.append({"type": "TECHNICAL_EXECUTION"})
+        return steps
+
+    def _application_payload(self, row, *, full: bool = False) -> dict:
+        payload = dict(row)
+        for key in ("requires_data_owner_validation", "requires_application_owner_validation", "requires_digital_signature", "allows_temporary_grants"):
+            payload[key] = bool(payload.get(key))
+        if not full:
+            return payload
+        app_id = row["id"]
+        version = row["configuration_version"]
+        payload["roles"] = [dict(r) for r in self.conn.execute("SELECT * FROM application_roles WHERE application_id=? AND is_active=1 ORDER BY display_order,name", (app_id,))]
+        payload["fields"] = [self._field_payload(r) for r in self.conn.execute("SELECT * FROM application_form_fields WHERE application_id=? AND configuration_version=? AND is_active=1 ORDER BY display_order", (app_id, version))]
+        workflow = self.conn.execute(
+            """SELECT wt.* FROM workflow_templates wt JOIN application_workflows aw ON aw.workflow_template_id=wt.id
+               WHERE aw.application_id=? AND aw.is_active=1 ORDER BY wt.configuration_version DESC LIMIT 1""", (app_id,)
+        ).fetchone()
+        payload["workflow"] = None
+        if workflow:
+            wf = dict(workflow)
+            wf["steps"] = [self._workflow_step_payload(s) for s in self.conn.execute("SELECT * FROM workflow_step_definitions WHERE workflow_template_id=? ORDER BY step_order", (workflow["id"],))]
+            payload["workflow"] = wf
+        return payload
+
+    @staticmethod
+    def _field_payload(row) -> dict:
+        result = dict(row)
+        result["required"] = bool(result.pop("is_required"))
+        result["read_only"] = bool(result.pop("is_read_only"))
+        result["key"] = result.pop("field_key")
+        result["type"] = result.pop("field_type")
+        result["options"] = json_value(result.pop("options_json"), {})
+        result["validation"] = json_value(result.pop("validation_rules_json"), {})
+        result["visibility"] = json_value(result.pop("visibility_rules_json"), {})
+        return result
+
+    @staticmethod
+    def _workflow_step_payload(row) -> dict:
+        result = dict(row)
+        result["required"] = bool(result.pop("is_required"))
+        result["configuration"] = json_value(result.pop("configuration_json"), {})
+        return result
+
+
+@dataclass
+class LifecycleAdapters:
+    directory: Any = None
+    provisioning: Any = None
+    signature: Any = None
+    notifications: Any = None
+
+    def __post_init__(self) -> None:
+        self.directory = self.directory or SyntheticDirectoryAdapter()
+        self.provisioning = self.provisioning or SimulatedProvisioningAdapter()
+        self.signature = self.signature or SimulatedSignatureAdapter()
+        self.notifications = self.notifications or DatabaseNotificationAdapter()
+
+
+class LifecycleService:
+    def __init__(self, conn, adapters: LifecycleAdapters | None = None) -> None:
+        self.conn = conn
+        self.adapters = adapters or LifecycleAdapters()
+
+    def employees(self, user_id: str, query: str = "") -> list[dict]:
+        authz = AuthorizationService(self.conn)
+        if not (authz.has_permission(user_id, "employee.search") or authz.has_permission(user_id, "access-request.create.self")):
+            raise ForbiddenError("Non sei autorizzato a consultare l'anagrafica.")
+        employees = self.adapters.directory.search(self.conn, query)
+        user = self._user(user_id)
+        if authz.has_permission(user_id, "employee.search"):
+            visible = []
+            for employee in employees:
+                resource = {
+                    "type": "EmployeeProfile", "id": employee["id"], "employee_profile_id": employee["id"],
+                    "manager_employee_id": employee["manager_employee_id"], "organization_unit_id": employee["primary_organization_unit_id"],
+                    "company": employee["company"],
+                }
+                if authz.can(user_id, "employee.search", resource):
+                    visible.append(employee)
+            return visible
+        return [e for e in employees if e["id"] == user["employee_profile_id"]]
+
+    def create_request(self, user_id: str, data: dict, *, correlation_id: str | None = None) -> dict:
+        user = self._user(user_id)
+        target_id = data.get("target_employee_id") or user["employee_profile_id"]
+        if not target_id:
+            raise ValidationError("Il profilo del destinatario non è disponibile.")
+        if target_id == user["employee_profile_id"]:
+            _require_permission(self.conn, user_id, "access-request.create.self")
+        else:
+            _require_permission(self.conn, user_id, "access-request.create.others")
+        target = self.conn.execute("SELECT * FROM employee_profiles WHERE id=?", (target_id,)).fetchone()
+        if not target:
+            raise NotFoundError("Destinatario non trovato.")
+        if target_id != user["employee_profile_id"]:
+            authz = AuthorizationService(self.conn)
+            target_resource = {
+                "id": target_id,
+                "employee_profile_id": target_id,
+                "manager_employee_id": target["manager_employee_id"],
+                "organization_unit_id": target["primary_organization_unit_id"],
+                "company": target["company"],
+            }
+            allowed = authz.can(user_id, "access-request.create.others", target_resource | {"type": "EmployeeProfile"})
+            allowed = allowed or authz.can(user_id, "access-request.create.others", target_resource | {"type": "OrganizationUnit"})
+            if not allowed:
+                raise ForbiddenError("Il destinatario non rientra nel tuo ambito di competenza.")
+        items = data.get("items") or []
+        if not items:
+            raise ValidationError("La richiesta deve contenere almeno un applicativo.")
+        request_id = new_uuid()
+        request_number = self._next_request_number()
+        insert(
+            self.conn,
+            "access_requests",
+            id=request_id,
+            request_number=request_number,
+            request_type="GRANT",
+            requester_user_id=user_id,
+            target_employee_id=target_id,
+            status="DRAFT",
+            general_reason=data.get("general_reason"),
+            origin_channel="MANUAL",
+            drafted_at=utcnow(),
+            correlation_id=correlation_id,
+        )
+        for item in items:
+            self._create_request_item(request_id, item)
+        functional_audit(self.conn, "ACCESS_REQUEST_DRAFTED", "AccessRequest", request_id, actor_id=user_id, correlation_id=correlation_id)
+        self.conn.commit()
+        if data.get("submit", False):
+            return self.submit_request(user_id, request_id, expected_version=1, correlation_id=correlation_id)
+        return self.request_detail(user_id, request_id, audit_read=False)
+
+    def submit_request(self, user_id: str, request_id: str, *, expected_version: int, correlation_id: str | None = None) -> dict:
+        request = self._request(request_id)
+        if request["requester_user_id"] != user_id:
+            raise ForbiddenError("Solo il richiedente può inviare la bozza.")
+        if request["status"] != "DRAFT":
+            raise ConflictError("La richiesta non è in bozza.")
+        if request["version"] != expected_version:
+            raise ConflictError("La richiesta è stata modificata da un altro utente.")
+        items = self.conn.execute("SELECT * FROM access_request_items WHERE request_id=?", (request_id,)).fetchall()
+        if not items:
+            raise ValidationError("La richiesta deve contenere almeno un applicativo.")
+        for item in items:
+            self._instantiate_workflow(item)
+        changed = self.conn.execute(
+            "UPDATE access_requests SET status='IN_PROGRESS', submitted_at=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=? AND version=?",
+            (utcnow(), request_id, expected_version),
+        ).rowcount
+        if not changed:
+            raise ConflictError("Conflitto di versione.")
+        functional_audit(self.conn, "ACCESS_REQUEST_SUBMITTED", "AccessRequest", request_id, actor_id=user_id, correlation_id=correlation_id)
+        self.conn.commit()
+        for item in items:
+            self._advance_item(item["id"], correlation_id=correlation_id)
+        self._aggregate_request(request_id)
+        self.conn.commit()
+        return self.request_detail(user_id, request_id, audit_read=False)
+
+    def list_requests(self, user_id: str, *, status: str | None = None, application_id: str | None = None, query: str = "", date_from: str | None = None, date_to: str | None = None, page: int = 1, page_size: int = 25) -> dict:
+        conditions, values = ["1=1"], []
+        if status:
+            conditions.append("r.status=?"); values.append(status)
+        if application_id:
+            conditions.append("EXISTS(SELECT 1 FROM access_request_items xi WHERE xi.request_id=r.id AND xi.application_id=?)"); values.append(application_id)
+        if query:
+            term = f"%{query}%"
+            conditions.append("(r.request_number LIKE ? OR e.first_name LIKE ? OR e.last_name LIKE ? OR EXISTS(SELECT 1 FROM access_request_items qi WHERE qi.request_id=r.id AND qi.application_name_snapshot LIKE ?))")
+            values.extend([term, term, term, term])
+        if date_from:
+            conditions.append("date(r.created_at)>=date(?)"); values.append(date_from)
+        if date_to:
+            conditions.append("date(r.created_at)<=date(?)"); values.append(date_to)
+        rows = self.conn.execute(
+            f"""SELECT r.*, e.first_name, e.last_name, e.corporate_username
+                FROM access_requests r JOIN employee_profiles e ON e.id=r.target_employee_id
+                WHERE {' AND '.join(conditions)} ORDER BY r.created_at DESC""", values
+        ).fetchall()
+        visible = [r for r in rows if self._can_read_request(user_id, r["id"])]
+        total = len(visible)
+        start = max(page - 1, 0) * page_size
+        result = []
+        for row in visible[start:start + page_size]:
+            data = dict(row)
+            data["items"] = [dict(i) for i in self.conn.execute("SELECT id,application_id,application_name_snapshot,status,planned_execution_mode FROM access_request_items WHERE request_id=? ORDER BY application_name_snapshot", (row["id"],))]
+            result.append(data)
+        return {"items": result, "page": page, "page_size": page_size, "total": total}
+
+    def request_detail(self, user_id: str, request_id: str, *, audit_read: bool = True) -> dict:
+        if not self._can_read_request(user_id, request_id):
+            raise ForbiddenError("Richiesta non visibile.")
+        request = self.conn.execute(
+            """SELECT r.*, e.employee_number, e.first_name, e.last_name, e.corporate_username,
+                      e.corporate_email, e.phone, e.company, e.site, e.responsibility_center,
+                      e.primary_organization_unit_id, ou.name organization_unit_name
+               FROM access_requests r JOIN employee_profiles e ON e.id=r.target_employee_id
+               LEFT JOIN organization_units ou ON ou.id=e.primary_organization_unit_id WHERE r.id=?""", (request_id,)
+        ).fetchone()
+        if not request:
+            raise NotFoundError("Richiesta non trovata.")
+        payload = dict(request)
+        payload["items"] = [self._item_detail(i["id"]) for i in self.conn.execute("SELECT id FROM access_request_items WHERE request_id=? ORDER BY rowid", (request_id,))]
+        if audit_read:
+            functional_audit(self.conn, "ACCESS_REQUEST_VIEWED", "AccessRequest", request_id, actor_id=user_id, correlation_id=request["correlation_id"])
+            self.conn.commit()
+        return payload
+
+    def decide_approval(self, user_id: str, step_id: str, *, decision: str, note: str | None, expected_item_version: int, correlation_id: str | None = None) -> dict:
+        step = self.conn.execute(
+            """SELECT s.*, i.application_id, i.version item_version, i.request_id, i.status item_status
+               FROM approval_steps s JOIN access_request_items i ON i.id=s.item_id WHERE s.id=?""", (step_id,)
+        ).fetchone()
+        if not step:
+            raise NotFoundError("Passo approvativo non trovato.")
+        if step["status"] != "PENDING" or step["item_version"] != expected_item_version:
+            raise ConflictError("Il passo è già stato elaborato o la richiesta è cambiata.")
+        previous = self.conn.execute("SELECT 1 FROM approval_steps WHERE item_id=? AND step_order<? AND status!='APPROVED'", (step["item_id"], step["step_order"])).fetchone()
+        if previous:
+            raise ConflictError("Un passo precedente non è ancora concluso.")
+        permission = "access-request.approve.processing" if step["approval_type"] == "DATA_PROCESSING_APPROVAL" else "access-request.approve.application"
+        if step["approval_type"] == "DIGITAL_SIGNATURE":
+            request = self._request(step["request_id"])
+            if request["requester_user_id"] != user_id:
+                raise ForbiddenError("La firma spetta al richiedente.")
+        elif step["approval_type"] == "DATA_PROCESSING_APPROVAL":
+            authz = AuthorizationService(self.conn)
+            purposes = [r[0] for r in self.conn.execute("SELECT purpose_id FROM access_request_item_purposes WHERE item_id=?", (step["item_id"],))]
+            units = [r[0] for r in self.conn.execute("SELECT organization_unit_id FROM access_request_item_organization_units WHERE item_id=?", (step["item_id"],))]
+            allowed_scope = any(authz.can(user_id, permission, {"type": "DataProcessingPurpose", "id": value, "purpose_id": value}) for value in purposes)
+            allowed_scope = allowed_scope or any(authz.can(user_id, permission, {"type": "OrganizationUnit", "id": value, "organization_unit_id": value}) for value in units)
+            if not allowed_scope:
+                raise ForbiddenError("La richiesta non rientra nel tuo ambito di trattamento.")
+        else:
+            _require_permission(self.conn, user_id, permission, {"type": "Application", "id": step["application_id"], "application_id": step["application_id"]})
+        allowed = {"APPROVE": "APPROVED", "REJECT": "REJECTED", "RETURN": "RETURNED_FOR_CHANGES", "SIGN": "APPROVED"}
+        if decision not in allowed:
+            raise ValidationError("Decisione non valida.")
+        if decision in {"REJECT", "RETURN"} and not note:
+            raise ValidationError("La nota è obbligatoria per rifiuto o richiesta di integrazione.")
+        if step["approval_type"] == "DIGITAL_SIGNATURE" and decision not in {"SIGN", "REJECT"}:
+            raise ValidationError("Il passo richiede firma o rifiuto.")
+        status = allowed[decision]
+        changed = self.conn.execute(
+            "UPDATE approval_steps SET status=?,actual_approver_user_id=?,decided_at=?,outcome=?,note=? WHERE id=? AND status='PENDING'",
+            (status, user_id, utcnow(), decision, note, step_id),
+        ).rowcount
+        if not changed:
+            raise ConflictError("Il passo è stato elaborato da un altro utente.")
+        self.conn.execute("UPDATE access_request_items SET version=version+1 WHERE id=? AND version=?", (step["item_id"], expected_item_version))
+        if step["approval_type"] == "DIGITAL_SIGNATURE" and decision == "SIGN":
+            digest = hashlib.sha256(f"{step['request_id']}:{step_id}".encode()).hexdigest()
+            signed = self.adapters.signature.sign(user_id=user_id, document_hash=digest)
+            insert(self.conn, "digital_signatures", access_request_id=step["request_id"], approval_step_id=step_id, signer_user_id=user_id, requested_at=step["assigned_at"] or utcnow(), signed_at=utcnow(), verification_metadata_json={"simulated": True}, **signed)
+        if status == "REJECTED":
+            self.conn.execute("UPDATE access_request_items SET status='REJECTED', completed_at=? WHERE id=?", (utcnow(), step["item_id"]))
+        elif status == "RETURNED_FOR_CHANGES":
+            self.conn.execute("UPDATE access_request_items SET status='DRAFT' WHERE id=?", (step["item_id"],))
+        functional_audit(self.conn, f"APPROVAL_{decision}", "ApprovalStep", step_id, actor_id=user_id, correlation_id=correlation_id, reason=note)
+        self.conn.commit()
+        if status == "APPROVED":
+            self._advance_item(step["item_id"], correlation_id=correlation_id)
+        self._aggregate_request(step["request_id"])
+        self.conn.commit()
+        return self.request_detail(user_id, step["request_id"], audit_read=False)
+
+    def approval_queue(self, user_id: str) -> list[dict]:
+        authz = AuthorizationService(self.conn)
+        rows = self.conn.execute(
+            """SELECT s.*,i.application_id,i.application_name_snapshot,i.version item_version,i.request_id,
+                      r.request_number,e.first_name,e.last_name
+               FROM approval_steps s JOIN access_request_items i ON i.id=s.item_id
+               JOIN access_requests r ON r.id=i.request_id JOIN employee_profiles e ON e.id=r.target_employee_id
+               WHERE s.status='PENDING' AND NOT EXISTS(
+                 SELECT 1 FROM approval_steps p WHERE p.item_id=s.item_id AND p.step_order<s.step_order AND p.status!='APPROVED'
+               ) ORDER BY s.assigned_at,r.created_at"""
+        ).fetchall()
+        visible = []
+        for row in rows:
+            if row["approval_type"] == "DATA_PROCESSING_APPROVAL":
+                allowed = self._can_approve_processing(user_id, row["item_id"])
+            elif row["approval_type"] == "APPLICATION_APPROVAL":
+                allowed = authz.can(user_id, "access-request.approve.application", {"type": "Application", "id": row["application_id"], "application_id": row["application_id"]})
+            else:
+                allowed = self._request(row["request_id"])["requester_user_id"] == user_id
+            if allowed:
+                visible.append(dict(row))
+        return visible
+
+    def resubmit_item(self, user_id: str, item_id: str, *, answers: dict, expected_item_version: int, correlation_id: str | None = None) -> dict:
+        item = self.conn.execute(
+            """SELECT i.*,r.requester_user_id,r.id request_id FROM access_request_items i
+               JOIN access_requests r ON r.id=i.request_id WHERE i.id=?""", (item_id,)
+        ).fetchone()
+        if not item:
+            raise NotFoundError("Elemento della richiesta non trovato.")
+        if item["requester_user_id"] != user_id:
+            raise ForbiddenError("Solo il richiedente può integrare i dati.")
+        if item["status"] != "DRAFT" or item["version"] != expected_item_version:
+            raise ConflictError("L'elemento non è modificabile o è stato aggiornato.")
+        returned = self.conn.execute("SELECT 1 FROM approval_steps WHERE item_id=? AND status='RETURNED_FOR_CHANGES'", (item_id,)).fetchone()
+        if not returned:
+            raise ConflictError("L'elemento non risulta restituito per integrazione.")
+        fields = self.conn.execute("SELECT * FROM application_form_fields WHERE application_id=? AND configuration_version=? AND is_active=1 ORDER BY display_order", (item["application_id"], item["application_configuration_version"])).fetchall()
+        self._validate_answers(fields, answers)
+        changed = self.conn.execute(
+            "UPDATE access_request_items SET status='PENDING_APPROVAL',version=version+1 WHERE id=? AND version=?",
+            (item_id, expected_item_version),
+        ).rowcount
+        if not changed:
+            raise ConflictError("Conflitto di versione.")
+        self.conn.execute("UPDATE application_form_submissions SET answers_json=?,searchable_attributes_json=?,submitted_at=? WHERE item_id=?", (json.dumps(answers, sort_keys=True), json.dumps({k:v for k,v in answers.items() if isinstance(v,(str,int,float,bool))}, sort_keys=True), utcnow(), item_id))
+        self.conn.execute("UPDATE approval_steps SET status='PENDING',actual_approver_user_id=NULL,decided_at=NULL,outcome=NULL,note=NULL WHERE item_id=?", (item_id,))
+        self.conn.execute("UPDATE access_requests SET status='IN_PROGRESS',completed_at=NULL,version=version+1,updated_at=CURRENT_TIMESTAMP WHERE id=?", (item["request_id"],))
+        functional_audit(self.conn, "ACCESS_REQUEST_ITEM_RESUBMITTED", "AccessRequestItem", item_id, actor_id=user_id, correlation_id=correlation_id)
+        self.conn.commit()
+        self._advance_item(item_id, correlation_id=correlation_id)
+        self._aggregate_request(item["request_id"])
+        self.conn.commit()
+        return self.request_detail(user_id, item["request_id"], audit_read=False)
+
+    def technical_queue(self, user_id: str) -> list[dict]:
+        _require_permission(self.conn, user_id, "technical-execution.read")
+        rows = self.conn.execute(
+            """SELECT te.*, i.application_id, i.application_name_snapshot, i.request_id,
+                      r.request_number, e.first_name, e.last_name
+               FROM technical_executions te JOIN access_request_items i ON i.id=te.item_id
+               JOIN access_requests r ON r.id=i.request_id JOIN employee_profiles e ON e.id=r.target_employee_id
+               WHERE te.status IN ('PENDING','TAKEN','ERROR') ORDER BY te.started_at, r.created_at"""
+        ).fetchall()
+        authz = AuthorizationService(self.conn)
+        return [dict(r) for r in rows if authz.can(user_id, "technical-execution.read", {"type": "Application", "id": r["application_id"], "application_id": r["application_id"]})]
+
+    def take_execution(self, user_id: str, execution_id: str, *, correlation_id: str | None = None) -> dict:
+        execution = self._execution(execution_id)
+        _require_permission(self.conn, user_id, "technical-execution.assign.self", {"type": "Application", "id": execution["application_id"], "application_id": execution["application_id"]})
+        if execution["status"] not in {"PENDING", "ERROR"}:
+            raise ConflictError("Esecuzione non disponibile per la presa in carico.")
+        self.conn.execute("UPDATE technical_executions SET status='TAKEN', assigned_technician_user_id=?, taken_at=? WHERE id=?", (user_id, utcnow(), execution_id))
+        self.conn.execute("UPDATE access_request_items SET status='IN_MANUAL_EXECUTION',version=version+1 WHERE id=?", (execution["item_id"],))
+        functional_audit(self.conn, "TECHNICAL_EXECUTION_TAKEN", "TechnicalExecution", execution_id, actor_id=user_id, correlation_id=correlation_id)
+        self.conn.commit()
+        return row_dict(self.conn.execute("SELECT * FROM technical_executions WHERE id=?", (execution_id,)).fetchone())
+
+    def complete_execution(self, user_id: str, execution_id: str, *, success: bool, notes: str | None, correlation_id: str | None = None) -> dict:
+        execution = self._execution(execution_id)
+        _require_permission(self.conn, user_id, "technical-execution.complete", {"type": "Application", "id": execution["application_id"], "application_id": execution["application_id"]})
+        if execution["execution_mode"] != "MANUAL" or execution["status"] not in {"PENDING", "TAKEN", "ERROR"}:
+            raise ConflictError("Esecuzione non completabile manualmente.")
+        status = "SUCCEEDED" if success else "FAILED"
+        self.conn.execute(
+            "UPDATE technical_executions SET status=?,executor_user_id=?,started_at=COALESCE(started_at,?),finished_at=?,outcome=?,technical_notes=? WHERE id=?",
+            (status, user_id, utcnow(), utcnow(), status, notes, execution_id),
+        )
+        if success:
+            self._finish_successful_execution(execution["item_id"], execution_id, executor_id=user_id)
+        else:
+            self.conn.execute("UPDATE access_request_items SET status='INTEGRATION_ERROR',version=version+1 WHERE id=?", (execution["item_id"],))
+        functional_audit(self.conn, "TECHNICAL_EXECUTION_COMPLETED", "TechnicalExecution", execution_id, actor_id=user_id, correlation_id=correlation_id, outcome="SUCCESS" if success else "FAILURE", reason=notes)
+        self._aggregate_request(execution["request_id"])
+        self.conn.commit()
+        return self.request_detail(user_id, execution["request_id"], audit_read=False)
+
+    def retry_automatic_execution(self, user_id: str, execution_id: str, *, fallback_to_manual: bool = False, correlation_id: str | None = None) -> dict:
+        execution = self._execution(execution_id)
+        _require_permission(self.conn, user_id, "technical-execution.complete", {"type": "Application", "id": execution["application_id"], "application_id": execution["application_id"]})
+        if execution["status"] != "ERROR":
+            raise ConflictError("Solo un'esecuzione in errore può essere ritentata.")
+        if fallback_to_manual:
+            manual_id = self._create_manual_execution(execution["item_id"], operation=execution["operation_type"])
+            self.conn.execute("UPDATE access_request_items SET status='PENDING_TECHNICAL_EXECUTION',version=version+1 WHERE id=?", (execution["item_id"],))
+            self.conn.commit()
+            return {"execution_id": manual_id, "mode": "MANUAL"}
+        self._run_automatic(execution["item_id"], operation=execution["operation_type"], correlation_id=correlation_id)
+        self._aggregate_request(execution["request_id"])
+        self.conn.commit()
+        return self.request_detail(user_id, execution["request_id"], audit_read=False)
+
+    def list_grants(self, user_id: str, *, status: str | None = None, employee_id: str | None = None, application_id: str | None = None) -> list[dict]:
+        where, values = ["1=1"], []
+        if status:
+            where.append("g.status=?"); values.append(status)
+        if employee_id:
+            where.append("g.employee_profile_id=?"); values.append(employee_id)
+        if application_id:
+            where.append("g.application_id=?"); values.append(application_id)
+        rows = self.conn.execute(
+            f"""SELECT g.*, e.first_name,e.last_name,e.employee_number,e.manager_employee_id,e.primary_organization_unit_id,e.company,
+                       a.name application_name,a.code application_code,
+                       ar.name role_name,ou.name organization_unit_name,dp.name purpose_name
+                FROM access_grants g JOIN employee_profiles e ON e.id=g.employee_profile_id
+                JOIN applications a ON a.id=g.application_id JOIN application_roles ar ON ar.id=g.role_id
+                LEFT JOIN organization_units ou ON ou.id=g.organization_unit_id
+                LEFT JOIN data_processing_purposes dp ON dp.id=g.purpose_id
+                WHERE {' AND '.join(where)} ORDER BY e.last_name,a.name,ar.name""", values
+        ).fetchall()
+        return [dict(r) for r in rows if self._can_read_grant(user_id, r)]
+
+    def revoke_grant(self, user_id: str, grant_id: str, *, reason: str, origin: str = "MANUAL", correlation_id: str | None = None) -> dict:
+        grant = self.conn.execute("SELECT g.*,a.code application_code,a.name application_name,a.configuration_version,a.provisioning_mode FROM access_grants g JOIN applications a ON a.id=g.application_id WHERE g.id=?", (grant_id,)).fetchone()
+        if not grant:
+            raise NotFoundError("Abilitazione non trovata.")
+        if grant["status"] != "ACTIVE":
+            raise ConflictError("L'abilitazione non è attiva.")
+        if user_id:
+            authz = AuthorizationService(self.conn)
+            allowed = authz.has_permission(user_id, "job.execute")
+            if authz.has_permission(user_id, "access-revocation.create"):
+                allowed = allowed or authz.can(user_id, "access-revocation.create", {"type": "Application", "id": grant["application_id"], "application_id": grant["application_id"]})
+                allowed = allowed or grant["employee_profile_id"] == self._user(user_id)["employee_profile_id"]
+                employee = self.conn.execute("SELECT id,manager_employee_id,primary_organization_unit_id,company FROM employee_profiles WHERE id=?", (grant["employee_profile_id"],)).fetchone()
+                employee_resource = {"type": "EmployeeProfile", "id": employee["id"], "employee_profile_id": employee["id"], "manager_employee_id": employee["manager_employee_id"], "organization_unit_id": employee["primary_organization_unit_id"], "company": employee["company"]}
+                allowed = allowed or authz.can(user_id, "access-revocation.create", employee_resource)
+            if not allowed:
+                raise ForbiddenError("Non sei autorizzato a revocare l'abilitazione.")
+        request_id = insert(
+            self.conn, "access_requests", request_number=self._next_request_number(), request_type="REVOKE",
+            requester_user_id=user_id or self._system_user_id(), target_employee_id=grant["employee_profile_id"], status="IN_PROGRESS",
+            general_reason=reason, origin_channel="AUTOMATIC_PROCESS" if origin != "MANUAL" else "MANUAL", submitted_at=utcnow(), correlation_id=correlation_id,
+        )
+        item_id = insert(
+            self.conn, "access_request_items", request_id=request_id, application_id=grant["application_id"], status="REVOCATION_PENDING",
+            specific_reason=reason, valid_from=today(), application_configuration_version=grant["configuration_version"],
+            application_code_snapshot=grant["application_code"], application_name_snapshot=grant["application_name"], planned_execution_mode=grant["provisioning_mode"],
+        )
+        revocation_id = insert(self.conn, "access_revocations", access_grant_id=grant_id, revocation_item_id=item_id, reason=reason, origin=origin, status="PENDING", requested_at=utcnow())
+        functional_audit(self.conn, "ACCESS_REVOCATION_REQUESTED", "AccessRevocation", revocation_id, actor_id=user_id, correlation_id=correlation_id, reason=reason)
+        self.conn.commit()
+        if grant["provisioning_mode"] == "AUTOMATIC":
+            self._run_automatic(item_id, operation="REVOKE", correlation_id=correlation_id)
+        else:
+            self._create_manual_execution(item_id, operation="REVOKE")
+            self.conn.execute("UPDATE access_request_items SET status='PENDING_TECHNICAL_EXECUTION' WHERE id=?", (item_id,))
+        self.conn.commit()
+        return {"request_id": request_id, "revocation_id": revocation_id, "item_id": item_id}
+
+    def run_termination_job(self, user_id: str, *, correlation_id: str | None = None) -> dict:
+        _require_permission(self.conn, user_id, "job.execute")
+        rows = self.conn.execute(
+            """SELECT DISTINCT g.id FROM access_grants g JOIN employee_profiles e ON e.id=g.employee_profile_id
+               WHERE g.status='ACTIVE' AND (e.relationship_status!='ACTIVE' OR (e.relationship_end_date IS NOT NULL AND date(e.relationship_end_date)<=date('now')))
+               AND NOT EXISTS(SELECT 1 FROM access_revocations ar WHERE ar.access_grant_id=g.id AND ar.status IN ('PENDING','IN_PROGRESS','COMPLETED'))"""
+        ).fetchall()
+        created, errors = [], []
+        for row in rows:
+            try:
+                created.append(self.revoke_grant(user_id, row["id"], reason="Revoca automatica per cessazione", origin="TERMINATION", correlation_id=correlation_id))
+            except DomainError as exc:
+                errors.append({"grant_id": row["id"], "error": str(exc)})
+        functional_audit(self.conn, "TERMINATION_JOB_COMPLETED", "IntegrationJob", correlation_id or "manual", actor_id=user_id, correlation_id=correlation_id, metadata={"created": len(created), "errors": len(errors)})
+        self.conn.commit()
+        return {"created": created, "errors": errors, "processed": len(rows)}
+
+    def run_expiration_job(self, user_id: str, *, correlation_id: str | None = None) -> dict:
+        _require_permission(self.conn, user_id, "job.execute")
+        rows = self.conn.execute("SELECT id FROM access_grants WHERE status='ACTIVE' AND expires_at IS NOT NULL AND date(expires_at)<date('now')").fetchall()
+        for row in rows:
+            self.conn.execute("UPDATE access_grants SET status='EXPIRED',version=version+1 WHERE id=?", (row["id"],))
+            functional_audit(self.conn, "ACCESS_GRANT_EXPIRED", "AccessGrant", row["id"], actor_id=None, correlation_id=correlation_id)
+        self.conn.commit()
+        return {"expired": len(rows)}
+
+    def notifications(self, user_id: str, *, unread_only: bool = False) -> list[dict]:
+        _require_permission(self.conn, user_id, "notification.read.self")
+        extra = "AND read_at IS NULL" if unread_only else ""
+        return [dict(r) | {"payload": json_value(r["payload_json"], {})} for r in self.conn.execute(f"SELECT * FROM notifications WHERE recipient_user_id=? {extra} ORDER BY sent_at DESC,scheduled_at DESC", (user_id,))]
+
+    def mark_notification_read(self, user_id: str, notification_id: str) -> None:
+        _require_permission(self.conn, user_id, "notification.read.self")
+        changed = self.conn.execute("UPDATE notifications SET read_at=? WHERE id=? AND recipient_user_id=?", (utcnow(), notification_id, user_id)).rowcount
+        if not changed:
+            raise NotFoundError("Notifica non trovata.")
+        self.conn.commit()
+
+    def audit_logs(self, user_id: str, *, query: str = "", outcome: str | None = None, limit: int = 200) -> list[dict]:
+        _require_permission(self.conn, user_id, "audit.read")
+        conditions, values = ["1=1"], []
+        if query:
+            term = f"%{query}%"; conditions.append("(action LIKE ? OR entity_type LIKE ? OR entity_id LIKE ?)"); values.extend([term,term,term])
+        if outcome:
+            conditions.append("outcome=?"); values.append(outcome)
+        values.append(limit)
+        return [dict(r) | {"metadata": json_value(r["metadata_json"], {})} for r in self.conn.execute(f"SELECT * FROM audit_logs WHERE {' AND '.join(conditions)} ORDER BY occurred_at DESC LIMIT ?", values)]
+
+    def audit_csv(self, user_id: str) -> str:
+        _require_permission(self.conn, user_id, "audit.export")
+        rows = self.audit_logs(user_id, limit=10_000)
+        output = io.StringIO()
+        fields = ["occurred_at", "actor_id", "action", "entity_type", "entity_id", "outcome", "reason", "correlation_id"]
+        writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader(); writer.writerows(rows)
+        return output.getvalue()
+
+    def report_summary(self, user_id: str) -> dict:
+        _require_permission(self.conn, user_id, "report.read")
+        scalar = lambda sql: self.conn.execute(sql).fetchone()[0]
+        return {
+            "open_requests": scalar("SELECT count(*) FROM access_requests WHERE status IN ('DRAFT','SUBMITTED','IN_PROGRESS','ERROR')"),
+            "pending_approvals": scalar("SELECT count(*) FROM approval_steps WHERE status='PENDING'"),
+            "pending_technical_executions": scalar("SELECT count(*) FROM technical_executions WHERE status IN ('PENDING','TAKEN','ERROR')"),
+            "active_grants": scalar("SELECT count(*) FROM access_grants WHERE status='ACTIVE'"),
+            "pending_revocations": scalar("SELECT count(*) FROM access_revocations WHERE status IN ('PENDING','IN_PROGRESS')"),
+            "integration_errors": scalar("SELECT count(*) FROM technical_executions WHERE status='ERROR'"),
+            "requests_by_status": [dict(r) for r in self.conn.execute("SELECT status,count(*) count FROM access_requests GROUP BY status ORDER BY status")],
+            "grants_by_application": [dict(r) for r in self.conn.execute("SELECT a.name application,count(*) count FROM access_grants g JOIN applications a ON a.id=g.application_id WHERE g.status='ACTIVE' GROUP BY a.id ORDER BY count DESC")],
+        }
+
+    def dashboard(self, user_id: str) -> dict:
+        authz = AuthorizationService(self.conn)
+        result = {"my_requests": self.list_requests(user_id, page_size=5), "permissions": authz.permissions(user_id)}
+        if authz.has_permission(user_id, "technical-execution.read"):
+            result["technical_queue"] = self.technical_queue(user_id)[:5]
+        if authz.has_permission(user_id, "report.read"):
+            result["summary"] = self.report_summary(user_id)
+        if authz.has_permission(user_id, "notification.read.self"):
+            result["notifications"] = self.notifications(user_id, unread_only=True)[:5]
+        return result
+
+    def _create_request_item(self, request_id: str, data: dict) -> str:
+        app = self.conn.execute("SELECT * FROM applications WHERE id=? AND status='ACTIVE'", (data["application_id"],)).fetchone()
+        if not app:
+            raise ValidationError("Applicativo non disponibile.")
+        role_ids = data.get("role_ids") or []
+        if not role_ids:
+            raise ValidationError(f"Seleziona almeno un ruolo per {app['name']}.")
+        schema_rows = self.conn.execute("SELECT * FROM application_form_fields WHERE application_id=? AND configuration_version=? AND is_active=1 ORDER BY display_order", (app["id"], app["configuration_version"])).fetchall()
+        answers = data.get("answers") or {}
+        self._validate_answers(schema_rows, answers)
+        expires_at = data.get("expires_at")
+        if expires_at and not app["allows_temporary_grants"]:
+            raise ValidationError(f"{app['name']} non consente abilitazioni temporanee.")
+        item_id = insert(
+            self.conn, "access_request_items", request_id=request_id, application_id=app["id"], status="DRAFT",
+            specific_reason=data.get("specific_reason"), valid_from=data.get("valid_from") or today(), expires_at=expires_at,
+            application_configuration_version=app["configuration_version"], application_code_snapshot=app["code"],
+            application_name_snapshot=app["name"], planned_execution_mode=app["provisioning_mode"],
+        )
+        for role_id in role_ids:
+            add_request_item_role(self.conn, item_id, role_id)
+        for organization_unit_id in data.get("organization_unit_ids", []):
+            ou = self.conn.execute("SELECT * FROM organization_units WHERE id=? AND is_active=1", (organization_unit_id,)).fetchone()
+            if not ou:
+                raise ValidationError("Unità organizzativa non valida.")
+            insert(self.conn, "access_request_item_organization_units", item_id=item_id, organization_unit_id=ou["id"], organization_unit_code_snapshot=ou["code"], organization_unit_name_snapshot=ou["name"])
+        for purpose_id in data.get("purpose_ids", []):
+            purpose = self.conn.execute("SELECT * FROM data_processing_purposes WHERE id=? AND status='ACTIVE'", (purpose_id,)).fetchone()
+            if not purpose:
+                raise ValidationError("Finalità di trattamento non valida.")
+            insert(self.conn, "access_request_item_purposes", item_id=item_id, purpose_id=purpose["id"], purpose_code_snapshot=purpose["code"], purpose_name_snapshot=purpose["name"])
+        schema = {"fields": [CatalogService._field_payload(r) for r in schema_rows]}
+        insert(self.conn, "application_form_submissions", item_id=item_id, schema_version=app["configuration_version"], schema_snapshot_json=schema, answers_json=answers, searchable_attributes_json={k: v for k, v in answers.items() if isinstance(v, (str, int, float, bool))})
+        return item_id
+
+    @staticmethod
+    def _validate_answers(fields, answers: dict) -> None:
+        errors = []
+        for row in fields:
+            visibility = json_value(row["visibility_rules_json"], {})
+            depends_on = visibility.get("field")
+            if depends_on and answers.get(depends_on) != visibility.get("equals"):
+                continue
+            value = answers.get(row["field_key"])
+            if row["is_required"] and (value is None or value == "" or value == []):
+                errors.append(f"{row['label']}: campo obbligatorio")
+            options = json_value(row["options_json"], {})
+            allowed = options.get("values") or options.get("options")
+            if value not in (None, "", []) and allowed:
+                values = value if isinstance(value, list) else [value]
+                if any(v not in allowed for v in values):
+                    errors.append(f"{row['label']}: valore non ammesso")
+            rules = json_value(row["validation_rules_json"], {})
+            if isinstance(value, str) and rules.get("maxLength") and len(value) > int(rules["maxLength"]):
+                errors.append(f"{row['label']}: lunghezza massima superata")
+        if errors:
+            raise ValidationError("; ".join(errors))
+
+    def _instantiate_workflow(self, item) -> None:
+        workflow = self.conn.execute(
+            """SELECT wt.* FROM workflow_templates wt JOIN application_workflows aw ON aw.workflow_template_id=wt.id
+               WHERE aw.application_id=? AND aw.is_active=1 ORDER BY wt.configuration_version DESC LIMIT 1""", (item["application_id"],)
+        ).fetchone()
+        if workflow:
+            definitions = self.conn.execute("SELECT * FROM workflow_step_definitions WHERE workflow_template_id=? ORDER BY step_order", (workflow["id"],)).fetchall()
+        else:
+            app = self.conn.execute("SELECT * FROM applications WHERE id=?", (item["application_id"],)).fetchone()
+            raw = CatalogService._default_workflow(dict(app))
+            definitions = [{"step_type": x["type"], "step_order": n, "approver_rule": x.get("approver_rule"), "is_required": 1, "configuration_json": "{}"} for n, x in enumerate(raw, 1)]
+        snapshot = [{"type": d["step_type"], "order": d["step_order"], "approver_rule": d["approver_rule"], "required": bool(d["is_required"])} for d in definitions]
+        self.conn.execute("UPDATE access_request_items SET workflow_template_id=?,workflow_configuration_snapshot_json=?,status='PENDING_APPROVAL' WHERE id=?", (workflow["id"] if workflow else None, json.dumps(snapshot), item["id"]))
+        for definition in definitions:
+            if definition["step_type"] == "TECHNICAL_EXECUTION":
+                continue
+            insert(
+                self.conn, "approval_steps", item_id=item["id"], approval_type=definition["step_type"], step_order=definition["step_order"],
+                status="PENDING", approver_rule=definition["approver_rule"], assigned_at=utcnow(), workflow_configuration_version=workflow["configuration_version"] if workflow else item["application_configuration_version"],
+            )
+
+    def _advance_item(self, item_id: str, *, correlation_id: str | None = None) -> None:
+        item = self.conn.execute("SELECT i.*,r.requester_user_id FROM access_request_items i JOIN access_requests r ON r.id=i.request_id WHERE i.id=?", (item_id,)).fetchone()
+        if not item or item["status"] in {"REJECTED", "DRAFT", "COMPLETED", "REVOKED"}:
+            return
+        pending = self.conn.execute("SELECT * FROM approval_steps WHERE item_id=? AND status='PENDING' ORDER BY step_order LIMIT 1", (item_id,)).fetchone()
+        if pending:
+            if pending["approval_type"] == "DIGITAL_SIGNATURE":
+                self.conn.execute("UPDATE access_request_items SET status='PENDING_SIGNATURE' WHERE id=?", (item_id,))
+                self._notify(item["requester_user_id"], "SIGNATURE_REQUIRED", "Firma richiesta", {"item_id": item_id, "step_id": pending["id"]})
+            else:
+                self.conn.execute("UPDATE access_request_items SET status='PENDING_APPROVAL' WHERE id=?", (item_id,))
+                self._notify_approvers(item["application_id"], pending["approval_type"], item_id, pending["id"])
+            self.conn.commit(); return
+        if item["planned_execution_mode"] == "AUTOMATIC":
+            self._run_automatic(item_id, operation="GRANT", correlation_id=correlation_id)
+        elif item["planned_execution_mode"] == "MIXED":
+            self._run_automatic(item_id, operation="GRANT", correlation_id=correlation_id, require_verification=True)
+        else:
+            self._create_manual_execution(item_id, operation="GRANT")
+            self.conn.execute("UPDATE access_request_items SET status='PENDING_TECHNICAL_EXECUTION',version=version+1 WHERE id=?", (item_id,))
+            self._notify_technicians(item["application_id"], item_id)
+        self.conn.commit()
+
+    def _run_automatic(self, item_id: str, *, operation: str, correlation_id: str | None, require_verification: bool = False) -> None:
+        context = self.conn.execute(
+            """SELECT i.*,a.code,a.name,a.integration_key,a.provisioning_mode,r.target_employee_id,r.id request_id,
+                      e.employee_number,e.corporate_username
+               FROM access_request_items i JOIN applications a ON a.id=i.application_id
+               JOIN access_requests r ON r.id=i.request_id JOIN employee_profiles e ON e.id=r.target_employee_id WHERE i.id=?""", (item_id,)
+        ).fetchone()
+        attempt = self.conn.execute("SELECT COALESCE(max(attempt_number),0)+1 FROM technical_executions WHERE item_id=? AND operation_type=?", (item_id, operation)).fetchone()[0]
+        execution_id = insert(self.conn, "technical_executions", item_id=item_id, operation_type=operation, execution_mode="AUTOMATIC", status="RUNNING", started_at=utcnow(), attempt_number=attempt)
+        job_id = insert(self.conn, "integration_jobs", integration_type="SIMULATED", target_system=context["integration_key"] or context["code"], operation=operation, status="RUNNING", correlation_id=correlation_id, access_request_id=context["request_id"], technical_execution_id=execution_id, scheduled_at=utcnow(), started_at=utcnow(), attempt_count=attempt, sanitized_payload_json={"employee_number": context["employee_number"], "application": context["code"]})
+        self.conn.execute("UPDATE access_request_items SET status='IN_AUTOMATIC_EXECUTION',version=version+1 WHERE id=?", (item_id,))
+        result = self.adapters.provisioning.execute(integration_key=context["integration_key"], operation=operation, employee=dict(context), application=dict(context))
+        if result.success:
+            self.conn.execute("UPDATE technical_executions SET status='SUCCEEDED',finished_at=?,outcome='SUCCESS',external_operation_id=? WHERE id=?", (utcnow(), result.external_operation_id, execution_id))
+            self.conn.execute("UPDATE integration_jobs SET status='SUCCEEDED',finished_at=?,sanitized_response_json=? WHERE id=?", (utcnow(), json.dumps({"external_operation_id": result.external_operation_id}), job_id))
+            if require_verification:
+                self._create_manual_execution(item_id, operation="VERIFY")
+                self.conn.execute("UPDATE access_request_items SET status='PENDING_TECHNICAL_EXECUTION' WHERE id=?", (item_id,))
+                self._notify_technicians(context["application_id"], item_id)
+            else:
+                self._finish_successful_execution(item_id, execution_id, external_account_id=result.external_account_id)
+        else:
+            self.conn.execute("UPDATE technical_executions SET status='ERROR',finished_at=?,outcome='FAILURE',error_code=?,sanitized_error_message=?,external_operation_id=? WHERE id=?", (utcnow(), result.error_code, result.error_message, result.external_operation_id, execution_id))
+            self.conn.execute("UPDATE integration_jobs SET status='FAILED',finished_at=?,error_code=?,error_description=? WHERE id=?", (utcnow(), result.error_code, result.error_message, job_id))
+            self.conn.execute("UPDATE access_request_items SET status='INTEGRATION_ERROR' WHERE id=?", (item_id,))
+            functional_audit(self.conn, "AUTOMATIC_EXECUTION_FAILED", "TechnicalExecution", execution_id, actor_id=None, correlation_id=correlation_id, outcome="FAILURE", reason=result.error_code)
+        self.conn.commit()
+
+    def _create_manual_execution(self, item_id: str, *, operation: str) -> str:
+        existing = self.conn.execute("SELECT id FROM technical_executions WHERE item_id=? AND operation_type=? AND execution_mode='MANUAL' AND status IN ('PENDING','TAKEN')", (item_id, operation)).fetchone()
+        if existing:
+            return existing["id"]
+        attempt = self.conn.execute("SELECT COALESCE(max(attempt_number),0)+1 FROM technical_executions WHERE item_id=? AND operation_type=?", (item_id, operation)).fetchone()[0]
+        return insert(self.conn, "technical_executions", item_id=item_id, operation_type=operation, execution_mode="MANUAL", status="PENDING", attempt_number=attempt)
+
+    def _finish_successful_execution(self, item_id: str, execution_id: str, *, executor_id: str | None = None, external_account_id: str | None = None) -> None:
+        item = self.conn.execute("SELECT i.*,r.request_type,r.target_employee_id,r.id request_id FROM access_request_items i JOIN access_requests r ON r.id=i.request_id WHERE i.id=?", (item_id,)).fetchone()
+        if item["request_type"] == "REVOKE":
+            rev = self.conn.execute("SELECT * FROM access_revocations WHERE revocation_item_id=?", (item_id,)).fetchone()
+            self.conn.execute("UPDATE access_grants SET status='REVOKED',revoked_at=?,version=version+1 WHERE id=?", (utcnow(), rev["access_grant_id"]))
+            self.conn.execute("UPDATE access_revocations SET status='COMPLETED',executed_at=?,outcome='SUCCESS',technical_execution_id=? WHERE id=?", (utcnow(), execution_id, rev["id"]))
+            self.conn.execute("UPDATE access_request_items SET status='REVOKED',completed_at=?,version=version+1 WHERE id=?", (utcnow(), item_id))
+            functional_audit(self.conn, "ACCESS_GRANT_REVOKED", "AccessGrant", rev["access_grant_id"], actor_id=executor_id)
+        else:
+            role_ids = [r["role_id"] for r in self.conn.execute("SELECT role_id FROM access_request_item_roles WHERE item_id=?", (item_id,))]
+            ou_ids = [r["organization_unit_id"] for r in self.conn.execute("SELECT organization_unit_id FROM access_request_item_organization_units WHERE item_id=?", (item_id,))] or [None]
+            purpose_ids = [r["purpose_id"] for r in self.conn.execute("SELECT purpose_id FROM access_request_item_purposes WHERE item_id=?", (item_id,))] or [None]
+            for role_id, ou_id, purpose_id in product(role_ids, ou_ids, purpose_ids):
+                try:
+                    grant_id = insert(
+                        self.conn, "access_grants", employee_profile_id=item["target_employee_id"], application_id=item["application_id"], role_id=role_id,
+                        organization_unit_id=ou_id, purpose_id=purpose_id, originating_item_id=item_id, status="ACTIVE", activated_at=utcnow(),
+                        expires_at=item["expires_at"], provisioning_mode=item["planned_execution_mode"], external_account_id=external_account_id,
+                    )
+                    functional_audit(self.conn, "ACCESS_GRANT_ACTIVATED", "AccessGrant", grant_id, actor_id=executor_id)
+                except sqlite3.IntegrityError as exc:
+                    if "uq_active_access_grants" not in str(exc) and "UNIQUE constraint failed" not in str(exc):
+                        raise
+            self.conn.execute("UPDATE access_request_items SET status='COMPLETED',completed_at=?,version=version+1 WHERE id=?", (utcnow(), item_id))
+        self._aggregate_request(item["request_id"])
+
+    def _aggregate_request(self, request_id: str) -> None:
+        statuses = [r[0] for r in self.conn.execute("SELECT status FROM access_request_items WHERE request_id=?", (request_id,))]
+        if not statuses:
+            return
+        completed = {"COMPLETED", "REVOKED"}
+        if all(s in completed for s in statuses):
+            status, completed_at = "COMPLETED", utcnow()
+        elif all(s in completed | {"REJECTED", "CANCELLED"} for s in statuses) and any(s == "REJECTED" for s in statuses):
+            status, completed_at = "REJECTED", utcnow()
+        elif any(s in {"INTEGRATION_ERROR", "REVOCATION_ERROR"} for s in statuses):
+            status, completed_at = "ERROR", None
+        elif all(s == "DRAFT" for s in statuses):
+            status, completed_at = "DRAFT", None
+        else:
+            status, completed_at = "IN_PROGRESS", None
+        self.conn.execute("UPDATE access_requests SET status=?,completed_at=?,updated_at=CURRENT_TIMESTAMP,version=version+1 WHERE id=?", (status, completed_at, request_id))
+
+    def _item_detail(self, item_id: str) -> dict:
+        row = self.conn.execute("SELECT * FROM access_request_items WHERE id=?", (item_id,)).fetchone()
+        data = dict(row)
+        data["workflow_snapshot"] = json_value(data.pop("workflow_configuration_snapshot_json"), [])
+        data["roles"] = [dict(r) for r in self.conn.execute("SELECT role_id,role_code_snapshot code,role_name_snapshot name FROM access_request_item_roles WHERE item_id=?", (item_id,))]
+        data["organization_units"] = [dict(r) for r in self.conn.execute("SELECT organization_unit_id id,organization_unit_code_snapshot code,organization_unit_name_snapshot name FROM access_request_item_organization_units WHERE item_id=?", (item_id,))]
+        data["purposes"] = [dict(r) for r in self.conn.execute("SELECT purpose_id id,purpose_code_snapshot code,purpose_name_snapshot name FROM access_request_item_purposes WHERE item_id=?", (item_id,))]
+        form = self.conn.execute("SELECT * FROM application_form_submissions WHERE item_id=?", (item_id,)).fetchone()
+        data["form"] = dict(form) | {"schema": json_value(form["schema_snapshot_json"], {}), "answers": json_value(form["answers_json"], {})} if form else None
+        data["approvals"] = [dict(r) for r in self.conn.execute("SELECT * FROM approval_steps WHERE item_id=? ORDER BY step_order", (item_id,))]
+        data["executions"] = [dict(r) for r in self.conn.execute("SELECT * FROM technical_executions WHERE item_id=? ORDER BY attempt_number", (item_id,))]
+        return data
+
+    def _can_read_request(self, user_id: str, request_id: str) -> bool:
+        request = self.conn.execute("SELECT requester_user_id,target_employee_id FROM access_requests WHERE id=?", (request_id,)).fetchone()
+        if not request:
+            return False
+        authz = AuthorizationService(self.conn)
+        user = self._user(user_id)
+        if request["target_employee_id"] == user["employee_profile_id"] and authz.has_permission(user_id, "access-request.read.self"):
+            return True
+        if authz.has_permission(user_id, "access-request.read.all"):
+            return True
+        if not authz.has_permission(user_id, "access-request.read.scoped"):
+            return False
+        items = self.conn.execute("SELECT id,application_id FROM access_request_items WHERE request_id=?", (request_id,)).fetchall()
+        if any(authz.can(user_id, "access-request.read.scoped", {"type": "Application", "id": item["application_id"], "application_id": item["application_id"]}) for item in items):
+            return True
+        item_ids = [item["id"] for item in items]
+        if item_ids:
+            marks = ",".join("?" for _ in item_ids)
+            purposes = [r[0] for r in self.conn.execute(f"SELECT purpose_id FROM access_request_item_purposes WHERE item_id IN ({marks})", item_ids)]
+            if any(authz.can(user_id, "access-request.read.scoped", {"type": "DataProcessingPurpose", "id": value, "purpose_id": value}) for value in purposes):
+                return True
+            units = [r[0] for r in self.conn.execute(f"SELECT organization_unit_id FROM access_request_item_organization_units WHERE item_id IN ({marks})", item_ids)]
+            if any(authz.can(user_id, "access-request.read.scoped", {"type": "OrganizationUnit", "id": value, "organization_unit_id": value}) for value in units):
+                return True
+        employee = self.conn.execute("SELECT id,manager_employee_id,primary_organization_unit_id,company FROM employee_profiles WHERE id=?", (request["target_employee_id"],)).fetchone()
+        resource = {"type": "EmployeeProfile", "id": employee["id"], "employee_profile_id": employee["id"], "manager_employee_id": employee["manager_employee_id"], "organization_unit_id": employee["primary_organization_unit_id"], "company": employee["company"]}
+        return authz.can(user_id, "access-request.read.scoped", resource)
+
+    def _can_approve_processing(self, user_id: str, item_id: str) -> bool:
+        authz = AuthorizationService(self.conn)
+        if not authz.has_permission(user_id, "access-request.approve.processing"):
+            return False
+        purposes = [r[0] for r in self.conn.execute("SELECT purpose_id FROM access_request_item_purposes WHERE item_id=?", (item_id,))]
+        units = [r[0] for r in self.conn.execute("SELECT organization_unit_id FROM access_request_item_organization_units WHERE item_id=?", (item_id,))]
+        return any(authz.can(user_id, "access-request.approve.processing", {"type": "DataProcessingPurpose", "id": value, "purpose_id": value}) for value in purposes) or any(authz.can(user_id, "access-request.approve.processing", {"type": "OrganizationUnit", "id": value, "organization_unit_id": value}) for value in units)
+
+    def _can_read_grant(self, user_id: str, grant) -> bool:
+        authz = AuthorizationService(self.conn)
+        user = self._user(user_id)
+        if grant["employee_profile_id"] == user["employee_profile_id"] and authz.has_permission(user_id, "access-grant.read.self"):
+            return True
+        if authz.has_permission(user_id, "access-grant.read.all"):
+            return True
+        if authz.can(user_id, "access-grant.read.scoped", {"type": "Application", "id": grant["application_id"], "application_id": grant["application_id"]}):
+            return True
+        employee_resource = {
+            "type": "EmployeeProfile", "id": grant["employee_profile_id"], "employee_profile_id": grant["employee_profile_id"],
+            "manager_employee_id": grant.get("manager_employee_id") if isinstance(grant, dict) else grant["manager_employee_id"],
+            "organization_unit_id": grant.get("primary_organization_unit_id") if isinstance(grant, dict) else grant["primary_organization_unit_id"],
+            "company": grant.get("company") if isinstance(grant, dict) else grant["company"],
+        }
+        return authz.can(user_id, "access-grant.read.scoped", employee_resource)
+
+    def _notify(self, user_id: str | None, notification_type: str, subject: str, payload: dict) -> None:
+        if user_id:
+            self.adapters.notifications.send(self.conn, recipient_user_id=user_id, notification_type=notification_type, subject=subject, payload=payload)
+
+    def _notify_approvers(self, application_id: str, approval_type: str, item_id: str, step_id: str) -> None:
+        role = "DATA_PROCESSING_MANAGER" if approval_type == "DATA_PROCESSING_APPROVAL" else "APPLICATION_MANAGER"
+        rows = self.conn.execute("""SELECT DISTINCT ura.user_id FROM user_role_assignments ura JOIN system_roles sr ON sr.id=ura.role_id
+                                    WHERE sr.code=? AND ura.status='ACTIVE'""", (role,)).fetchall()
+        for row in rows:
+            authz = AuthorizationService(self.conn)
+            permission = "access-request.approve.processing" if role == "DATA_PROCESSING_MANAGER" else "access-request.approve.application"
+            if (role == "DATA_PROCESSING_MANAGER" and self._can_approve_processing(row["user_id"], item_id)) or authz.can(row["user_id"], permission, {"type": "Application", "id": application_id, "application_id": application_id}):
+                self._notify(row["user_id"], "APPROVAL_REQUIRED", "Richiesta da validare", {"item_id": item_id, "step_id": step_id})
+
+    def _notify_technicians(self, application_id: str, item_id: str) -> None:
+        rows = self.conn.execute("""SELECT DISTINCT ura.user_id FROM user_role_assignments ura JOIN system_roles sr ON sr.id=ura.role_id
+                                    WHERE sr.code='APPLICATION_TECHNICIAN' AND ura.status='ACTIVE'""").fetchall()
+        for row in rows:
+            if AuthorizationService(self.conn).can(row["user_id"], "technical-execution.read", {"type": "Application", "id": application_id, "application_id": application_id}):
+                self._notify(row["user_id"], "TECHNICAL_EXECUTION_REQUIRED", "Intervento tecnico richiesto", {"item_id": item_id})
+
+    def _request(self, request_id: str):
+        row = self.conn.execute("SELECT * FROM access_requests WHERE id=?", (request_id,)).fetchone()
+        if not row:
+            raise NotFoundError("Richiesta non trovata.")
+        return row
+
+    def _user(self, user_id: str):
+        row = self.conn.execute("SELECT * FROM users WHERE id=? AND account_status='ACTIVE'", (user_id,)).fetchone()
+        if not row:
+            raise ForbiddenError("Utente non attivo.")
+        return row
+
+    def _execution(self, execution_id: str):
+        row = self.conn.execute("""SELECT te.*,i.application_id,i.request_id FROM technical_executions te
+                                   JOIN access_request_items i ON i.id=te.item_id WHERE te.id=?""", (execution_id,)).fetchone()
+        if not row:
+            raise NotFoundError("Esecuzione tecnica non trovata.")
+        return row
+
+    def _next_request_number(self) -> str:
+        year = datetime.now(UTC).year
+        count = self.conn.execute("SELECT count(*) FROM access_requests WHERE request_number LIKE ?", (f"GRH-{year}-%",)).fetchone()[0]
+        for sequence in range(count + 1, count + 1000):
+            number = f"GRH-{year}-{sequence:05d}"
+            if not self.conn.execute("SELECT 1 FROM access_requests WHERE request_number=?", (number,)).fetchone():
+                return number
+        raise ConflictError("Impossibile generare il numero richiesta.")
+
+    def _system_user_id(self) -> str:
+        row = self.conn.execute("""SELECT u.id FROM users u JOIN user_role_assignments ura ON ura.user_id=u.id
+                                    JOIN system_roles sr ON sr.id=ura.role_id WHERE sr.code='SYSTEM' LIMIT 1""").fetchone()
+        if row:
+            return row["id"]
+        row = self.conn.execute("SELECT id FROM users WHERE account_status='ACTIVE' ORDER BY created_at LIMIT 1").fetchone()
+        if not row:
+            raise ValidationError("Nessun utente di sistema disponibile.")
+        return row["id"]
