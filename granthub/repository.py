@@ -34,13 +34,13 @@ def update_audit_log(conn: sqlite3.Connection, audit_id: str, **changes: Any) ->
 
 def seed_security_catalog(conn: sqlite3.Connection) -> None:
     roles={
-      'REQUESTER':['profile.read.self','employee.search','application.read','access-request.create.self','access-request.read.self','access-request.update.draft','access-request.cancel','notification.read.self','access-grant.read.self'],
+      'REQUESTER':['profile.read.self','employee.search','application.read','data-processing.read','access-request.create.self','access-request.read.self','access-request.update.draft','access-request.cancel','notification.read.self','access-grant.read.self'],
       'REQUESTER_FOR_OTHERS':['access-request.create.others','access-request.read.scoped'],
-      'LINE_MANAGER':['profile.read.subordinates','employee.search','application.read','access-request.read.scoped','access-request.create.others','access-grant.read.scoped','access-revocation.create'],
-      'DATA_PROCESSING_MANAGER':['application.read','access-request.read.scoped','access-request.approve.processing','notification.read.self'],
-      'APPLICATION_MANAGER':['application.read','access-request.read.scoped','access-request.approve.application','access-grant.read.scoped','access-revocation.create','notification.read.self'],
+      'LINE_MANAGER':['profile.read.subordinates','employee.search','application.read','data-processing.read','access-request.read.scoped','access-request.create.others','access-grant.read.scoped','access-revocation.create'],
+      'DATA_PROCESSING_MANAGER':['application.read','data-processing.read','data-processing.approve','access-request.read.scoped','access-request.approve.processing','notification.read.self'],
+      'APPLICATION_MANAGER':['application.read','data-processing.read','data-processing.approve','access-request.read.scoped','access-request.approve.application','access-grant.read.scoped','access-revocation.create','notification.read.self'],
       'APPLICATION_TECHNICIAN':['application.read','technical-execution.read','technical-execution.assign.self','technical-execution.complete','access-request.read.scoped','access-grant.read.scoped','access-revocation.execute','notification.read.self'],
-      'FUNCTIONAL_ADMIN':['application.read','application.configure','application-role.configure','workflow.configure','employee.search','access-request.read.all','access-grant.read.all','access-revocation.create','job.execute','report.read'],
+      'FUNCTIONAL_ADMIN':['application.read','application.configure','data-processing.read','data-processing.configure','application-role.configure','workflow.configure','employee.search','access-request.read.all','access-grant.read.all','access-revocation.create','job.execute','report.read'],
       'TECHNICAL_ADMIN':['application.read','integration.configure','integration-job.read','system.administration','technical-execution.read','job.execute','report.read'],
       'AUDITOR':['audit.read','audit.export'],
       'SECURITY_ADMIN':['user-role.manage','audit.read'],

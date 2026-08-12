@@ -214,3 +214,81 @@ def test_return_for_changes_resubmit_and_simulated_signature(prototype):
     )
     assert signed.status_code == 200
     assert signed.json()["items"][0]["status"] == "PENDING_TECHNICAL_EXECUTION"
+
+
+def test_data_processing_single_approval_expands_to_application_grants(prototype):
+    client, database = prototype
+    catalog = client.get("/api/v1/data-processings", headers=headers("user-1"))
+    assert catalog.status_code == 200
+    processing = next(row for row in catalog.json() if row["id"] == "processing-customer-ops")
+    detail = client.get(f"/api/v1/data-processings/{processing['id']}", headers=headers("user-1")).json()
+    assert {app["id"] for app in detail["applications"]} == {"app-erp", "app-crm"}
+    assert detail["roles"][0]["id"] == "processing-role-operator"
+
+    response = client.post(
+        "/api/v1/data-processing-requests",
+        headers=headers("user-1"),
+        json={
+            "data_processing_id": processing["id"],
+            "data_processing_role_id": "processing-role-operator",
+            "target_employee_id": "emp-1",
+            "general_reason": "AttivitÃ  operativa clienti sintetica",
+            "organization_unit_ids": ["ou-alpha-it"],
+            "purpose_ids": ["purpose-ops"],
+            "answers_by_application": {
+                "app-erp": {"businessReason": "Gestione ordini cliente", "highPrivilege": False},
+                "app-crm": {"region": "Italia Nord"},
+            },
+            "submit": True,
+        },
+    )
+    assert response.status_code == 201
+    request = response.json()
+    assert request["data_processing_snapshot"]["role"]["code"] == "OPERATOR"
+    assert len(request["items"]) == 2
+
+    conn = connect(database)
+    assert conn.execute("SELECT count(*) FROM approval_steps WHERE item_id IN (SELECT id FROM access_request_items WHERE request_id=?)", (request["id"],)).fetchone()[0] == 0
+    assert conn.execute("SELECT count(*) FROM data_processing_approval_steps WHERE request_id=?", (request["id"],)).fetchone()[0] == 1
+    conn.close()
+
+    approval = next(row for row in client.get("/api/v1/approvals", headers=headers("user-4")).json() if row["request_id"] == request["id"])
+    assert approval["approval_type"] == "DATA_PROCESSING_ACCESS_APPROVAL"
+    approved = client.post(
+        f"/api/v1/approvals/{approval['id']}/decision",
+        headers=headers("user-4"),
+        json={"decision": "APPROVE", "note": "Ruolo coerente con il trattamento", "expected_item_version": approval["item_version"]},
+    )
+    assert approved.status_code == 200
+    erp_item = next(item for item in approved.json()["items"] if item["application_id"] == "app-erp")
+    execution = next(row for row in client.get("/api/v1/technical-executions", headers=headers("user-3")).json() if row["item_id"] == erp_item["id"])
+    completed = client.post(
+        f"/api/v1/technical-executions/{execution['id']}/complete",
+        headers=headers("user-3"), json={"success": True, "notes": "Verifica bundle completata"},
+    )
+    assert completed.status_code == 200 and completed.json()["status"] == "COMPLETED"
+    grants = client.get("/api/v1/grants?employee_id=emp-1", headers=headers("user-1")).json()
+    processing_grants = [grant for grant in grants if grant["data_processing_id"] == processing["id"]]
+    assert {grant["application_id"] for grant in processing_grants} == {"app-erp", "app-crm"}
+
+
+def test_functional_admin_can_define_data_processing_mapping(prototype):
+    client, _ = prototype
+    payload = {
+        "code": "REPORTING_BUNDLE",
+        "name": "Reporting direzionale",
+        "description": "Bundle autorizzativo sintetico per la reportistica.",
+        "operational_owner_user_id": "user-4",
+        "delegate_user_ids": ["user-2"],
+        "application_ids": ["app-dwh"],
+        "roles": [{
+            "code": "ANALYST",
+            "name": "Analista",
+            "application_roles": [{"application_id": "app-dwh", "application_role_ids": ["role-dwh-read"]}],
+        }],
+    }
+    denied = client.post("/api/v1/data-processings", headers=headers("user-1"), json=payload)
+    assert denied.status_code == 403
+    created = client.post("/api/v1/data-processings", headers=headers("user-functional-admin"), json=payload)
+    assert created.status_code == 201
+    assert created.json()["roles"][0]["application_roles"][0]["application_role_id"] == "role-dwh-read"

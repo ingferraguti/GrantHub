@@ -6,6 +6,13 @@ export type Application = {
   requires_digital_signature:boolean; allows_temporary_grants:boolean; roles?:Array<Record<string,unknown>>;
   fields?:Array<Record<string,unknown>>; workflow?:Record<string,unknown>; field_count?:number; role_count?:number
 }
+export type DataProcessing = {
+  id:string;code:string;name:string;description:string;status:string;configuration_version:number;
+  operational_owner_user_id:string;operational_owner_name?:string;application_count?:number;role_count?:number;
+  delegates?:Array<{user_id:string;display_name:string}>;
+  applications?:Array<{id:string;code:string;name:string;provisioning_mode:string}>;
+  roles?:Array<{id:string;code:string;name:string;description?:string;application_roles:Array<Record<string,string>>}>;
+}
 
 const API = import.meta.env.VITE_API_URL || ''
 

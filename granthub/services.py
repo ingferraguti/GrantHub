@@ -307,6 +307,132 @@ class CatalogService:
         return result
 
 
+class DataProcessingCatalogService:
+    """Catalog of optional operational processing bundles.
+
+    The objects governed here are authorization bundles. They are deliberately
+    not represented as a complete GDPR Article 30 record of processing.
+    """
+
+    def __init__(self, conn) -> None:
+        self.conn = conn
+
+    def list(self, user_id: str, *, include_inactive: bool = False) -> list[dict]:
+        _require_permission(self.conn, user_id, "data-processing.read")
+        where = "" if include_inactive else "WHERE dp.status='ACTIVE'"
+        rows = self.conn.execute(
+            f"""SELECT dp.*,COALESCE(u.display_name,u.username) operational_owner_name,
+                       (SELECT count(*) FROM data_processing_applications dpa WHERE dpa.data_processing_id=dp.id) application_count,
+                       (SELECT count(*) FROM data_processing_roles dpr WHERE dpr.data_processing_id=dp.id AND dpr.is_active=1) role_count
+                FROM data_processings dp JOIN users u ON u.id=dp.operational_owner_user_id
+                {where} ORDER BY dp.name"""
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get(self, user_id: str, processing_id: str) -> dict:
+        _require_permission(self.conn, user_id, "data-processing.read")
+        row = self.conn.execute(
+            """SELECT dp.*,COALESCE(u.display_name,u.username) operational_owner_name
+               FROM data_processings dp JOIN users u ON u.id=dp.operational_owner_user_id WHERE dp.id=?""",
+            (processing_id,),
+        ).fetchone()
+        if not row:
+            raise NotFoundError("Trattamento dati non trovato.")
+        payload = dict(row)
+        payload["delegates"] = [dict(r) for r in self.conn.execute(
+            """SELECT u.id user_id,COALESCE(u.display_name,u.username) display_name,d.delegation_note,d.valid_from,d.valid_to
+               FROM data_processing_delegates d JOIN users u ON u.id=d.user_id
+               WHERE d.data_processing_id=? AND d.status='ACTIVE' ORDER BY display_name""", (processing_id,)
+        )]
+        payload["applications"] = [dict(r) for r in self.conn.execute(
+            """SELECT a.id,a.code,a.name,a.description,a.provisioning_mode,dpa.display_order
+               FROM data_processing_applications dpa JOIN applications a ON a.id=dpa.application_id
+               WHERE dpa.data_processing_id=? ORDER BY dpa.display_order,a.name""", (processing_id,)
+        )]
+        roles = []
+        for role in self.conn.execute(
+            "SELECT * FROM data_processing_roles WHERE data_processing_id=? AND is_active=1 ORDER BY name", (processing_id,)
+        ):
+            item = dict(role)
+            item["application_roles"] = [dict(r) for r in self.conn.execute(
+                """SELECT m.application_id,a.code application_code,a.name application_name,
+                          ar.id application_role_id,ar.code application_role_code,ar.name application_role_name
+                   FROM data_processing_role_application_roles m
+                   JOIN applications a ON a.id=m.application_id
+                   JOIN application_roles ar ON ar.id=m.application_role_id
+                   WHERE m.data_processing_role_id=? ORDER BY a.name,ar.name""", (role["id"],)
+            )]
+            roles.append(item)
+        payload["roles"] = roles
+        return payload
+
+    def create(self, user_id: str, data: dict, *, correlation_id: str | None = None) -> dict:
+        _require_permission(self.conn, user_id, "data-processing.configure")
+        code = data["code"].strip().upper()
+        if self.conn.execute("SELECT 1 FROM data_processings WHERE code=?", (code,)).fetchone():
+            raise ConflictError("Esiste giÃ  un trattamento dati con questo codice.")
+        description = data.get("description", "").strip()
+        if not description:
+            raise ValidationError("La descrizione del trattamento Ã¨ obbligatoria.")
+        owner = self.conn.execute("SELECT id FROM users WHERE id=? AND account_status='ACTIVE'", (data["operational_owner_user_id"],)).fetchone()
+        if not owner:
+            raise ValidationError("Il responsabile operativo non Ã¨ valido.")
+        application_ids = list(dict.fromkeys(data.get("application_ids") or []))
+        if not application_ids:
+            raise ValidationError("Il trattamento deve comprendere almeno un applicativo.")
+        existing_apps = {r["id"] for r in self.conn.execute(
+            f"SELECT id FROM applications WHERE status='ACTIVE' AND id IN ({','.join('?' for _ in application_ids)})", application_ids
+        )}
+        if existing_apps != set(application_ids):
+            raise ValidationError("Uno o piÃ¹ applicativi non sono disponibili.")
+        roles = data.get("roles") or []
+        if not roles:
+            raise ValidationError("Definisci almeno un ruolo nel trattamento.")
+        processing_id = insert(
+            self.conn, "data_processings", code=code, name=data["name"].strip(), description=description,
+            operational_owner_user_id=owner["id"], status=data.get("status", "ACTIVE"),
+        )
+        for order, application_id in enumerate(application_ids):
+            insert(self.conn, "data_processing_applications", data_processing_id=processing_id, application_id=application_id, display_order=order)
+        for delegate_id in dict.fromkeys(data.get("delegate_user_ids") or []):
+            if not self.conn.execute("SELECT 1 FROM users WHERE id=? AND account_status='ACTIVE'", (delegate_id,)).fetchone():
+                raise ValidationError("Uno o piÃ¹ delegati non sono validi.")
+            if delegate_id != owner["id"]:
+                insert(self.conn, "data_processing_delegates", data_processing_id=processing_id, user_id=delegate_id, delegation_note="Delega autorizzativa interna")
+        seen_codes = set()
+        for role_data in roles:
+            role_code = role_data["code"].strip().upper()
+            if role_code in seen_codes:
+                raise ValidationError("I codici dei ruoli di trattamento devono essere univoci.")
+            seen_codes.add(role_code)
+            processing_role_id = insert(
+                self.conn, "data_processing_roles", data_processing_id=processing_id, code=role_code,
+                name=role_data["name"].strip(), description=role_data.get("description"),
+            )
+            mappings = role_data.get("application_roles") or []
+            mapped_apps = {mapping["application_id"] for mapping in mappings if mapping.get("application_role_ids")}
+            if mapped_apps != set(application_ids):
+                raise ValidationError(f"Il ruolo {role_data['name']} deve mappare almeno un ruolo per ogni applicativo.")
+            for mapping in mappings:
+                application_id = mapping["application_id"]
+                if application_id not in existing_apps:
+                    raise ValidationError("La mappatura contiene un applicativo esterno al trattamento.")
+                for application_role_id in dict.fromkeys(mapping.get("application_role_ids") or []):
+                    valid = self.conn.execute(
+                        "SELECT 1 FROM application_roles WHERE id=? AND application_id=? AND is_active=1",
+                        (application_role_id, application_id),
+                    ).fetchone()
+                    if not valid:
+                        raise ValidationError("La mappatura contiene un ruolo applicativo non valido.")
+                    insert(
+                        self.conn, "data_processing_role_application_roles", data_processing_role_id=processing_role_id,
+                        application_id=application_id, application_role_id=application_role_id,
+                    )
+        functional_audit(self.conn, "DATA_PROCESSING_CREATED", "DataProcessing", processing_id, actor_id=user_id, correlation_id=correlation_id)
+        self.conn.commit()
+        return self.get(user_id, processing_id)
+
+
 @dataclass
 class LifecycleAdapters:
     directory: Any = None
@@ -344,6 +470,128 @@ class LifecycleService:
                     visible.append(employee)
             return visible
         return [e for e in employees if e["id"] == user["employee_profile_id"]]
+
+    def create_data_processing_request(self, user_id: str, data: dict, *, correlation_id: str | None = None) -> dict:
+        user = self._user(user_id)
+        target_id = data.get("target_employee_id") or user["employee_profile_id"]
+        if not target_id:
+            raise ValidationError("Il profilo del destinatario non Ã¨ disponibile.")
+        if target_id == user["employee_profile_id"]:
+            _require_permission(self.conn, user_id, "access-request.create.self")
+        else:
+            _require_permission(self.conn, user_id, "access-request.create.others")
+            target = self.conn.execute("SELECT * FROM employee_profiles WHERE id=?", (target_id,)).fetchone()
+            if not target:
+                raise NotFoundError("Destinatario non trovato.")
+            resource = {
+                "id": target_id, "employee_profile_id": target_id, "manager_employee_id": target["manager_employee_id"],
+                "organization_unit_id": target["primary_organization_unit_id"], "company": target["company"],
+            }
+            authz = AuthorizationService(self.conn)
+            if not (authz.can(user_id, "access-request.create.others", resource | {"type": "EmployeeProfile"}) or
+                    authz.can(user_id, "access-request.create.others", resource | {"type": "OrganizationUnit"})):
+                raise ForbiddenError("Il destinatario non rientra nel tuo ambito di competenza.")
+        processing = self.conn.execute(
+            "SELECT * FROM data_processings WHERE id=? AND status='ACTIVE'", (data["data_processing_id"],)
+        ).fetchone()
+        role = self.conn.execute(
+            "SELECT * FROM data_processing_roles WHERE id=? AND data_processing_id=? AND is_active=1",
+            (data["data_processing_role_id"], data["data_processing_id"]),
+        ).fetchone()
+        if not processing or not role:
+            raise ValidationError("Il trattamento o il ruolo selezionato non Ã¨ disponibile.")
+        mappings = self.conn.execute(
+            """SELECT dpa.application_id,dpa.display_order,m.application_role_id,a.code application_code,a.name application_name,
+                      a.configuration_version,ar.code role_code,ar.name role_name
+               FROM data_processing_applications dpa JOIN applications a ON a.id=dpa.application_id
+               JOIN data_processing_role_application_roles m ON m.application_id=dpa.application_id
+               JOIN application_roles ar ON ar.id=m.application_role_id
+               WHERE dpa.data_processing_id=? AND m.data_processing_role_id=? AND a.status='ACTIVE' AND ar.is_active=1
+               ORDER BY dpa.display_order,ar.display_order,ar.name""",
+            (processing["id"], role["id"]),
+        ).fetchall()
+        application_ids = [r["application_id"] for r in self.conn.execute(
+            "SELECT application_id FROM data_processing_applications WHERE data_processing_id=? ORDER BY display_order", (processing["id"],)
+        )]
+        mapped_ids = {row["application_id"] for row in mappings}
+        if not application_ids or mapped_ids != set(application_ids):
+            raise ValidationError("Il ruolo di trattamento non dispone di una mappatura completa.")
+        mapping_snapshot = []
+        for application_id in application_ids:
+            app_rows = [dict(row) for row in mappings if row["application_id"] == application_id]
+            mapping_snapshot.append({
+                "application_id": application_id,
+                "application_code": app_rows[0]["application_code"],
+                "application_name": app_rows[0]["application_name"],
+                "application_configuration_version": app_rows[0]["configuration_version"],
+                "roles": [{"id": row["application_role_id"], "code": row["role_code"], "name": row["role_name"]} for row in app_rows],
+            })
+        request_id = new_uuid()
+        snapshot = {
+            "id": processing["id"], "code": processing["code"], "name": processing["name"],
+            "description": processing["description"], "configuration_version": processing["configuration_version"],
+            "operational_owner_user_id": processing["operational_owner_user_id"],
+            "role": {"id": role["id"], "code": role["code"], "name": role["name"], "description": role["description"]},
+            "application_mappings": mapping_snapshot,
+        }
+        insert(
+            self.conn, "access_requests", id=request_id, request_number=self._next_request_number(), request_type="GRANT",
+            requester_user_id=user_id, target_employee_id=target_id, status="DRAFT", general_reason=data.get("general_reason"),
+            origin_channel="MANUAL", drafted_at=utcnow(), correlation_id=correlation_id,
+            data_processing_id=processing["id"], data_processing_role_id=role["id"], data_processing_snapshot_json=snapshot,
+        )
+        answers_by_application = data.get("answers_by_application") or {}
+        common = {
+            "organization_unit_ids": data.get("organization_unit_ids") or [],
+            "purpose_ids": data.get("purpose_ids") or [],
+            "specific_reason": data.get("general_reason"), "valid_from": data.get("valid_from"), "expires_at": data.get("expires_at"),
+        }
+        for application in mapping_snapshot:
+            self._create_request_item(request_id, common | {
+                "application_id": application["application_id"],
+                "role_ids": [item["id"] for item in application["roles"]],
+                "answers": answers_by_application.get(application["application_id"], {}),
+            })
+        functional_audit(self.conn, "DATA_PROCESSING_ACCESS_DRAFTED", "AccessRequest", request_id, actor_id=user_id, correlation_id=correlation_id)
+        self.conn.commit()
+        if data.get("submit", False):
+            return self._submit_data_processing_request(user_id, request_id, expected_version=1, correlation_id=correlation_id)
+        return self.request_detail(user_id, request_id, audit_read=False)
+
+    def _submit_data_processing_request(self, user_id: str, request_id: str, *, expected_version: int, correlation_id: str | None = None) -> dict:
+        request = self._request(request_id)
+        if request["requester_user_id"] != user_id or request["status"] != "DRAFT":
+            raise ForbiddenError("Solo il richiedente puÃ² inviare la bozza del trattamento.")
+        if request["version"] != expected_version:
+            raise ConflictError("La richiesta Ã¨ stata modificata da un altro utente.")
+        processing = self.conn.execute("SELECT * FROM data_processings WHERE id=?", (request["data_processing_id"],)).fetchone()
+        if not processing:
+            raise ValidationError("Il trattamento dati non Ã¨ piÃ¹ disponibile.")
+        changed = self.conn.execute(
+            "UPDATE access_requests SET status='IN_PROGRESS',submitted_at=?,version=version+1,updated_at=CURRENT_TIMESTAMP WHERE id=? AND version=?",
+            (utcnow(), request_id, expected_version),
+        ).rowcount
+        if not changed:
+            raise ConflictError("Conflitto di versione.")
+        self.conn.execute(
+            """UPDATE access_request_items SET status='PENDING_APPROVAL',workflow_configuration_snapshot_json=?,version=version+1
+               WHERE request_id=?""",
+            (json.dumps([{"type": "DATA_PROCESSING_ACCESS_APPROVAL", "order": 1, "shared": True}, {"type": "TECHNICAL_EXECUTION", "order": 2}]), request_id),
+        )
+        step_id = insert(
+            self.conn, "data_processing_approval_steps", request_id=request_id, data_processing_id=request["data_processing_id"],
+            data_processing_role_id=request["data_processing_role_id"], expected_approver_user_id=processing["operational_owner_user_id"],
+            assigned_at=utcnow(), configuration_version=processing["configuration_version"],
+        )
+        approvers = {processing["operational_owner_user_id"]} | {r[0] for r in self.conn.execute(
+            "SELECT user_id FROM data_processing_delegates WHERE data_processing_id=? AND status='ACTIVE' AND (valid_to IS NULL OR valid_to>=date('now'))",
+            (processing["id"],),
+        )}
+        for approver_id in approvers:
+            self._notify(approver_id, "DATA_PROCESSING_APPROVAL_REQUIRED", "Autorizzazione al trattamento richiesta", {"request_id": request_id, "step_id": step_id})
+        functional_audit(self.conn, "DATA_PROCESSING_ACCESS_SUBMITTED", "AccessRequest", request_id, actor_id=user_id, correlation_id=correlation_id)
+        self.conn.commit()
+        return self.request_detail(user_id, request_id, audit_read=False)
 
     def create_request(self, user_id: str, data: dict, *, correlation_id: str | None = None) -> dict:
         user = self._user(user_id)
@@ -399,6 +647,8 @@ class LifecycleService:
 
     def submit_request(self, user_id: str, request_id: str, *, expected_version: int, correlation_id: str | None = None) -> dict:
         request = self._request(request_id)
+        if request["data_processing_id"]:
+            return self._submit_data_processing_request(user_id, request_id, expected_version=expected_version, correlation_id=correlation_id)
         if request["requester_user_id"] != user_id:
             raise ForbiddenError("Solo il richiedente può inviare la bozza.")
         if request["status"] != "DRAFT":
@@ -466,6 +716,11 @@ class LifecycleService:
         if not request:
             raise NotFoundError("Richiesta non trovata.")
         payload = dict(request)
+        payload["data_processing_snapshot"] = json_value(payload.pop("data_processing_snapshot_json"), None)
+        processing_approval = self.conn.execute(
+            "SELECT * FROM data_processing_approval_steps WHERE request_id=?", (request_id,)
+        ).fetchone()
+        payload["data_processing_approval"] = dict(processing_approval) if processing_approval else None
         payload["items"] = [self._item_detail(i["id"]) for i in self.conn.execute("SELECT id FROM access_request_items WHERE request_id=? ORDER BY rowid", (request_id,))]
         if audit_read:
             functional_audit(self.conn, "ACCESS_REQUEST_VIEWED", "AccessRequest", request_id, actor_id=user_id, correlation_id=request["correlation_id"])
@@ -478,6 +733,12 @@ class LifecycleService:
                FROM approval_steps s JOIN access_request_items i ON i.id=s.item_id WHERE s.id=?""", (step_id,)
         ).fetchone()
         if not step:
+            processing_step = self.conn.execute("SELECT * FROM data_processing_approval_steps WHERE id=?", (step_id,)).fetchone()
+            if processing_step:
+                return self._decide_data_processing_approval(
+                    user_id, processing_step, decision=decision, note=note,
+                    expected_version=expected_item_version, correlation_id=correlation_id,
+                )
             raise NotFoundError("Passo approvativo non trovato.")
         if step["status"] != "PENDING" or step["item_version"] != expected_item_version:
             raise ConflictError("Il passo è già stato elaborato o la richiesta è cambiata.")
@@ -530,6 +791,52 @@ class LifecycleService:
         self.conn.commit()
         return self.request_detail(user_id, step["request_id"], audit_read=False)
 
+    def _decide_data_processing_approval(self, user_id: str, step, *, decision: str, note: str | None, expected_version: int, correlation_id: str | None = None) -> dict:
+        if step["status"] != "PENDING" or step["version"] != expected_version:
+            raise ConflictError("L'autorizzazione Ã¨ giÃ  stata elaborata o la richiesta Ã¨ cambiata.")
+        _require_permission(self.conn, user_id, "data-processing.approve")
+        is_owner = self.conn.execute(
+            "SELECT 1 FROM data_processings WHERE id=? AND operational_owner_user_id=?", (step["data_processing_id"], user_id)
+        ).fetchone()
+        is_delegate = self.conn.execute(
+            """SELECT 1 FROM data_processing_delegates WHERE data_processing_id=? AND user_id=? AND status='ACTIVE'
+               AND valid_from<=CURRENT_TIMESTAMP AND (valid_to IS NULL OR valid_to>=CURRENT_TIMESTAMP)""",
+            (step["data_processing_id"], user_id),
+        ).fetchone()
+        if not (is_owner or is_delegate):
+            raise ForbiddenError("Non sei responsabile o delegato di questo trattamento.")
+        allowed = {"APPROVE": "APPROVED", "REJECT": "REJECTED", "RETURN": "RETURNED_FOR_CHANGES"}
+        if decision not in allowed:
+            raise ValidationError("Decisione non valida per l'autorizzazione al trattamento.")
+        if decision in {"REJECT", "RETURN"} and not note:
+            raise ValidationError("La nota Ã¨ obbligatoria per rifiuto o richiesta di integrazione.")
+        changed = self.conn.execute(
+            """UPDATE data_processing_approval_steps SET status=?,actual_approver_user_id=?,decided_at=?,outcome=?,note=?,version=version+1
+               WHERE id=? AND status='PENDING' AND version=?""",
+            (allowed[decision], user_id, utcnow(), decision, note, step["id"], expected_version),
+        ).rowcount
+        if not changed:
+            raise ConflictError("L'autorizzazione Ã¨ stata elaborata da un altro utente.")
+        item_ids = [r[0] for r in self.conn.execute("SELECT id FROM access_request_items WHERE request_id=? ORDER BY rowid", (step["request_id"],))]
+        if decision == "APPROVE":
+            functional_audit(
+                self.conn, "DATA_PROCESSING_ACCESS_APPROVED", "DataProcessingApproval", step["id"], actor_id=user_id,
+                correlation_id=correlation_id, reason=note, metadata={"generated_application_requests": len(item_ids)},
+            )
+            self.conn.commit()
+            for item_id in item_ids:
+                self._advance_item(item_id, correlation_id=correlation_id)
+        elif decision == "REJECT":
+            self.conn.execute("UPDATE access_request_items SET status='REJECTED',completed_at=?,version=version+1 WHERE request_id=?", (utcnow(), step["request_id"]))
+            functional_audit(self.conn, "DATA_PROCESSING_ACCESS_REJECTED", "DataProcessingApproval", step["id"], actor_id=user_id, correlation_id=correlation_id, reason=note)
+        else:
+            self.conn.execute("UPDATE access_request_items SET status='DRAFT',version=version+1 WHERE request_id=?", (step["request_id"],))
+            self.conn.execute("UPDATE access_requests SET status='DRAFT',completed_at=NULL,version=version+1 WHERE id=?", (step["request_id"],))
+            functional_audit(self.conn, "DATA_PROCESSING_ACCESS_RETURNED", "DataProcessingApproval", step["id"], actor_id=user_id, correlation_id=correlation_id, reason=note)
+        self._aggregate_request(step["request_id"])
+        self.conn.commit()
+        return self.request_detail(user_id, step["request_id"], audit_read=False)
+
     def approval_queue(self, user_id: str) -> list[dict]:
         authz = AuthorizationService(self.conn)
         rows = self.conn.execute(
@@ -551,6 +858,25 @@ class LifecycleService:
                 allowed = self._request(row["request_id"])["requester_user_id"] == user_id
             if allowed:
                 visible.append(dict(row))
+        if authz.has_permission(user_id, "data-processing.approve"):
+            processing_rows = self.conn.execute(
+                """SELECT s.id,s.request_id,s.status,s.assigned_at,s.version item_version,
+                          'DATA_PROCESSING_ACCESS_APPROVAL' approval_type,dp.id data_processing_id,
+                          dp.name application_name_snapshot,r.request_number,e.first_name,e.last_name
+                   FROM data_processing_approval_steps s JOIN data_processings dp ON dp.id=s.data_processing_id
+                   JOIN access_requests r ON r.id=s.request_id JOIN employee_profiles e ON e.id=r.target_employee_id
+                   WHERE s.status='PENDING' ORDER BY s.assigned_at"""
+            ).fetchall()
+            for row in processing_rows:
+                owner = self.conn.execute("SELECT 1 FROM data_processings WHERE id=? AND operational_owner_user_id=?", (row["data_processing_id"], user_id)).fetchone()
+                delegate = self.conn.execute(
+                    """SELECT 1 FROM data_processing_delegates WHERE data_processing_id=? AND user_id=? AND status='ACTIVE'
+                       AND valid_from<=CURRENT_TIMESTAMP AND (valid_to IS NULL OR valid_to>=CURRENT_TIMESTAMP)""",
+                    (row["data_processing_id"], user_id),
+                ).fetchone()
+                if owner or delegate:
+                    visible.append(dict(row))
+        visible.sort(key=lambda row: row.get("assigned_at") or "")
         return visible
 
     def resubmit_item(self, user_id: str, item_id: str, *, answers: dict, expected_item_version: int, correlation_id: str | None = None) -> dict:
@@ -920,7 +1246,7 @@ class LifecycleService:
         return insert(self.conn, "technical_executions", item_id=item_id, operation_type=operation, execution_mode="MANUAL", status="PENDING", attempt_number=attempt)
 
     def _finish_successful_execution(self, item_id: str, execution_id: str, *, executor_id: str | None = None, external_account_id: str | None = None) -> None:
-        item = self.conn.execute("SELECT i.*,r.request_type,r.target_employee_id,r.id request_id FROM access_request_items i JOIN access_requests r ON r.id=i.request_id WHERE i.id=?", (item_id,)).fetchone()
+        item = self.conn.execute("SELECT i.*,r.request_type,r.target_employee_id,r.id request_id,r.data_processing_id,r.data_processing_role_id FROM access_request_items i JOIN access_requests r ON r.id=i.request_id WHERE i.id=?", (item_id,)).fetchone()
         if item["request_type"] == "REVOKE":
             rev = self.conn.execute("SELECT * FROM access_revocations WHERE revocation_item_id=?", (item_id,)).fetchone()
             self.conn.execute("UPDATE access_grants SET status='REVOKED',revoked_at=?,version=version+1 WHERE id=?", (utcnow(), rev["access_grant_id"]))
@@ -937,6 +1263,7 @@ class LifecycleService:
                         self.conn, "access_grants", employee_profile_id=item["target_employee_id"], application_id=item["application_id"], role_id=role_id,
                         organization_unit_id=ou_id, purpose_id=purpose_id, originating_item_id=item_id, status="ACTIVE", activated_at=utcnow(),
                         expires_at=item["expires_at"], provisioning_mode=item["planned_execution_mode"], external_account_id=external_account_id,
+                        data_processing_id=item["data_processing_id"], data_processing_role_id=item["data_processing_role_id"],
                     )
                     functional_audit(self.conn, "ACCESS_GRANT_ACTIVATED", "AccessGrant", grant_id, actor_id=executor_id)
                 except sqlite3.IntegrityError as exc:
@@ -976,11 +1303,22 @@ class LifecycleService:
         return data
 
     def _can_read_request(self, user_id: str, request_id: str) -> bool:
-        request = self.conn.execute("SELECT requester_user_id,target_employee_id FROM access_requests WHERE id=?", (request_id,)).fetchone()
+        request = self.conn.execute("SELECT requester_user_id,target_employee_id,data_processing_id FROM access_requests WHERE id=?", (request_id,)).fetchone()
         if not request:
             return False
         authz = AuthorizationService(self.conn)
         user = self._user(user_id)
+        if request["data_processing_id"] and authz.has_permission(user_id, "data-processing.approve"):
+            if self.conn.execute(
+                "SELECT 1 FROM data_processings WHERE id=? AND operational_owner_user_id=?", (request["data_processing_id"], user_id)
+            ).fetchone():
+                return True
+            if self.conn.execute(
+                """SELECT 1 FROM data_processing_delegates WHERE data_processing_id=? AND user_id=? AND status='ACTIVE'
+                   AND valid_from<=CURRENT_TIMESTAMP AND (valid_to IS NULL OR valid_to>=CURRENT_TIMESTAMP)""",
+                (request["data_processing_id"], user_id),
+            ).fetchone():
+                return True
         if request["target_employee_id"] == user["employee_profile_id"] and authz.has_permission(user_id, "access-request.read.self"):
             return True
         if authz.has_permission(user_id, "access-request.read.all"):

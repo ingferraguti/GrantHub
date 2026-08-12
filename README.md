@@ -37,6 +37,19 @@ La UI include un selettore di identità esclusivamente per lo sviluppo. Permette
 
 Il CRM dimostra il provisioning automatico; il Data Warehouse dimostra firma simulata ed esecuzione manuale.
 
+## Trattamenti dati aggregati
+
+Il trattamento sintetico **Gestione operativa clienti** dimostra un ruolo di
+trattamento mappato sui ruoli READ di ERP e CRM. Il richiedente invia una sola
+richiesta autorizzativa; GrantHub crea due item applicativi, conserva lo snapshot
+della mappatura e, dopo una sola approvazione, avvia il provisioning specifico di
+ciascun applicativo.
+
+Questi oggetti sono bundle autorizzativi e non costituiscono da soli un registro
+dei trattamenti ai sensi del GDPR. Il disegno e la futura evoluzione documentale
+sono descritti in
+[docs/architecture/data-processings-gdpr.md](docs/architecture/data-processings-gdpr.md).
+
 ## Verifiche
 
 ```powershell

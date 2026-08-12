@@ -16,7 +16,7 @@ from granthub.adapters import LocalAttachmentStorageAdapter
 from granthub.db import connect, migrate
 from granthub.repository import insert, seed_security_catalog
 from granthub.security import AuthError, AuthorizationService, authenticate_bearer
-from granthub.services import CatalogService, DomainError, LifecycleAdapters, LifecycleService, functional_audit
+from granthub.services import CatalogService, DataProcessingCatalogService, DomainError, LifecycleAdapters, LifecycleService, functional_audit
 
 
 class RoleInput(BaseModel):
@@ -73,6 +73,42 @@ class RequestInput(BaseModel):
     target_employee_id: str | None = None
     general_reason: str | None = None
     items: list[RequestItemInput]
+    submit: bool = False
+
+
+class DataProcessingRoleMappingInput(BaseModel):
+    application_id: str
+    application_role_ids: list[str]
+
+
+class DataProcessingRoleInput(BaseModel):
+    code: str
+    name: str
+    description: str | None = None
+    application_roles: list[DataProcessingRoleMappingInput]
+
+
+class DataProcessingInput(BaseModel):
+    code: str
+    name: str
+    description: str
+    operational_owner_user_id: str
+    delegate_user_ids: list[str] = Field(default_factory=list)
+    application_ids: list[str]
+    roles: list[DataProcessingRoleInput]
+    status: str = "ACTIVE"
+
+
+class DataProcessingRequestInput(BaseModel):
+    data_processing_id: str
+    data_processing_role_id: str
+    target_employee_id: str | None = None
+    general_reason: str | None = None
+    organization_unit_ids: list[str] = Field(default_factory=list)
+    purpose_ids: list[str] = Field(default_factory=list)
+    valid_from: str | None = None
+    expires_at: str | None = None
+    answers_by_application: dict[str, dict[str, Any]] = Field(default_factory=dict)
     submit: bool = False
 
 
@@ -209,6 +245,18 @@ def create_app(*, db_path: str | None = None, adapters: LifecycleAdapters | None
     def publish_application(application_id: str, payload: ApplicationInput, request: Request, expected_version: int = Query(..., ge=1), current=Depends(actor), conn=Depends(get_conn)):
         return CatalogService(conn).publish_configuration(current["id"], application_id, payload.model_dump(), expected_version=expected_version, correlation_id=request.state.correlation_id)
 
+    @app.get("/api/v1/data-processings", tags=["data-processings"])
+    def data_processings(include_inactive: bool = False, current=Depends(actor), conn=Depends(get_conn)):
+        return DataProcessingCatalogService(conn).list(current["id"], include_inactive=include_inactive)
+
+    @app.get("/api/v1/data-processings/{processing_id}", tags=["data-processings"])
+    def data_processing(processing_id: str, current=Depends(actor), conn=Depends(get_conn)):
+        return DataProcessingCatalogService(conn).get(current["id"], processing_id)
+
+    @app.post("/api/v1/data-processings", status_code=201, tags=["data-processings"])
+    def create_data_processing(payload: DataProcessingInput, request: Request, current=Depends(actor), conn=Depends(get_conn)):
+        return DataProcessingCatalogService(conn).create(current["id"], payload.model_dump(), correlation_id=request.state.correlation_id)
+
     @app.get("/api/v1/employees", tags=["employees"])
     def employees(q: str = "", current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
         return svc.employees(current["id"], q)
@@ -225,6 +273,10 @@ def create_app(*, db_path: str | None = None, adapters: LifecycleAdapters | None
     @app.post("/api/v1/requests", status_code=201, tags=["requests"])
     def create_request(payload: RequestInput, request: Request, current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
         return svc.create_request(current["id"], payload.model_dump(), correlation_id=request.state.correlation_id)
+
+    @app.post("/api/v1/data-processing-requests", status_code=201, tags=["requests", "data-processings"])
+    def create_data_processing_request(payload: DataProcessingRequestInput, request: Request, current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return svc.create_data_processing_request(current["id"], payload.model_dump(), correlation_id=request.state.correlation_id)
 
     @app.post("/api/v1/requests/{request_id}/submit", tags=["requests"])
     def submit_request(request_id: str, request: Request, expected_version: int = Query(..., ge=1), current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
