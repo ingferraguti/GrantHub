@@ -41,6 +41,35 @@ def request_payload(application_id="app-erp", role_id="role-erp-read"):
     }
 
 
+def privacy_payload():
+    return {
+        "processes_personal_data": True,
+        "data_subject_categories": ["Dipendenti"],
+        "personal_data_categories": ["Dati identificativi", "Dati operativi"],
+        "recipient_categories": ["Personale autorizzato"],
+        "hosting_locations": ["Italia"],
+        "retention_policy": "Durata del rapporto e termini di legge.",
+        "security_measures": ["RBAC", "Cifratura in transito", "Audit"],
+        "privacy_contact": "privacy@example.invalid",
+        "supplier_role": "NONE",
+    }
+
+
+def register_payload():
+    return {
+        "record_role": "CONTROLLER", "status": "DRAFT",
+        "controller_name": "Alpha SpA", "controller_contact": "privacy@example.invalid",
+        "purposes": ["Reporting direzionale"], "legal_bases": ["Legittimo interesse"],
+        "data_subject_categories": ["Dipendenti"],
+        "personal_data_categories": ["Dati identificativi", "Dati lavorativi"],
+        "recipient_categories": ["Direzione"], "erasure_time_limits": "Dieci anni o minor termine applicabile.",
+        "security_measures": ["RBAC", "Cifratura", "Audit"],
+        "processing_categories": ["Consultazione", "Aggregazione"],
+        "risk_level": "MEDIUM", "dpia_required": False, "dpia_status": "NOT_REQUIRED",
+        "next_review_at": "2027-08-01",
+    }
+
+
 def test_health_identity_catalog_and_deny_by_default(prototype):
     client, _ = prototype
     assert client.get("/health").json()["status"] == "ok"
@@ -49,7 +78,7 @@ def test_health_identity_catalog_and_deny_by_default(prototype):
     assert all(identity["id"] != "user-system" for identity in identities)
     assert client.get("/api/v1/applications").status_code == 401
     assert client.get("/api/v1/applications", headers=headers("user-1")).status_code == 200
-    assert client.post("/api/v1/applications", headers=headers("user-1"), json={"code": "NO", "name": "Denied"}).status_code == 403
+    assert client.post("/api/v1/applications", headers=headers("user-1"), json={"code": "NO", "name": "Denied", "privacy": privacy_payload()}).status_code == 403
     visible_to_manager = client.get("/api/v1/employees", headers=headers("user-5")).json()
     assert {row["id"] for row in visible_to_manager} == {"emp-1", "emp-2", "emp-3"}
     requester_requests = client.get("/api/v1/requests", headers=headers("user-1")).json()["items"]
@@ -175,6 +204,7 @@ def test_application_configuration_is_versioned(prototype):
         "requires_application_owner_validation": True, "allows_temporary_grants": True,
         "roles": [{"code": "USER", "name": "Utente"}],
         "fields": [{"key": "reason", "label": "Motivazione", "type": "TEXTAREA", "required": True}],
+        "privacy": privacy_payload(),
     }
     created = client.post("/api/v1/applications", headers=headers("user-functional-admin"), json=payload)
     assert created.status_code == 201
@@ -286,9 +316,132 @@ def test_functional_admin_can_define_data_processing_mapping(prototype):
             "name": "Analista",
             "application_roles": [{"application_id": "app-dwh", "application_role_ids": ["role-dwh-read"]}],
         }],
+        "register": register_payload(),
     }
     denied = client.post("/api/v1/data-processings", headers=headers("user-1"), json=payload)
     assert denied.status_code == 403
     created = client.post("/api/v1/data-processings", headers=headers("user-functional-admin"), json=payload)
     assert created.status_code == 201
     assert created.json()["roles"][0]["application_roles"][0]["application_role_id"] == "role-dwh-read"
+
+
+def test_processing_register_is_versioned_scoped_and_exportable(prototype):
+    client, _ = prototype
+    records = client.get("/api/v1/processing-register", headers=headers("user-functional-admin"))
+    assert records.status_code == 200 and records.json()[0]["record_number"] == "ROPA-2026-0001"
+    record_id = records.json()[0]["id"]
+    detail = client.get(f"/api/v1/processing-register/{record_id}", headers=headers("user-4"))
+    assert detail.status_code == 200
+    assert {app["code"] for app in detail.json()["applications"]} == {"ERP", "CRM"}
+    assert all(app["privacy"] for app in detail.json()["applications"])
+    assert client.get(f"/api/v1/processing-register/{record_id}", headers=headers("user-1")).status_code == 403
+
+    update = register_payload() | {
+        "status": "PUBLISHED", "expected_version": 1, "change_reason": "Riesame annuale sintetico",
+        "purposes": ["Gestione operativa dei rapporti con i clienti", "Assistenza clienti"],
+    }
+    updated = client.put(f"/api/v1/processing-register/{record_id}", headers=headers("user-4"), json=update)
+    assert updated.status_code == 200 and updated.json()["version"] == 2
+    assert updated.json()["last_reviewed_at"]
+    assert len(updated.json()["versions"]) == 2
+    conflict = client.put(f"/api/v1/processing-register/{record_id}", headers=headers("user-4"), json=update)
+    assert conflict.status_code == 409
+    exported = client.get("/api/v1/processing-register/export", headers=headers("user-auditor"))
+    assert exported.status_code == 200 and "ROPA-2026-0001" in exported.text
+
+
+def test_legacy_processing_can_receive_a_register_record(prototype):
+    client, database = prototype
+    conn = connect(database)
+    conn.execute("DELETE FROM processing_register_versions WHERE processing_register_record_id='register-customer-ops'")
+    conn.execute("DELETE FROM processing_register_records WHERE id='register-customer-ops'")
+    conn.commit()
+    conn.close()
+    created = client.post(
+        "/api/v1/processing-register", headers=headers("user-4"),
+        json={"data_processing_id": "processing-customer-ops"} | register_payload(),
+    )
+    assert created.status_code == 201
+    assert created.json()["record_number"].startswith("ROPA-")
+
+
+def test_software_registration_requires_complete_privacy_profile(prototype):
+    client, _ = prototype
+    payload = {
+        "code": "NO_PRIVACY", "name": "Software incompleto", "provisioning_mode": "MANUAL",
+        "roles": [{"code": "USER", "name": "Utente"}],
+    }
+    missing = client.post("/api/v1/applications", headers=headers("user-functional-admin"), json=payload)
+    assert missing.status_code == 422
+    payload["privacy"] = privacy_payload() | {"security_measures": []}
+    incomplete = client.post("/api/v1/applications", headers=headers("user-functional-admin"), json=payload)
+    assert incomplete.status_code == 422
+
+
+def test_grants_only_installation_does_not_require_or_expose_gdpr_data(tmp_path: Path):
+    database = tmp_path / "grants-only.sqlite3"
+    conn = connect(str(database)); migrate(conn); load(conn); conn.close()
+    client = TestClient(create_app(db_path=str(database), enabled_modules="grants"))
+
+    configuration = client.get("/api/v1/modules").json()
+    assert {module["id"]: module["enabled"] for module in configuration["modules"]} == {
+        "grants": True, "conformia": False,
+    }
+    payload = {
+        "code": "GRANTS_ONLY", "name": "Solo abilitazioni", "provisioning_mode": "MANUAL",
+        "roles": [{"code": "USER", "name": "Utente"}],
+    }
+    created = client.post("/api/v1/applications", headers=headers("user-functional-admin"), json=payload)
+    assert created.status_code == 201
+    assert "privacy" not in created.json()
+    assert "privacy_profile_complete" not in created.json()
+    request = client.post("/api/v1/requests", headers=headers("user-1"), json=request_payload())
+    assert request.status_code == 201
+    conn = connect(str(database))
+    approval_types = {row[0] for row in conn.execute(
+        "SELECT approval_type FROM approval_steps WHERE item_id IN (SELECT id FROM access_request_items WHERE request_id=?)",
+        (request.json()["id"],),
+    )}
+    conn.close()
+    assert "DATA_PROCESSING_APPROVAL" not in approval_types
+    disabled = client.get("/api/v1/data-processings", headers=headers("user-functional-admin"))
+    assert disabled.status_code == 404
+    assert disabled.json()["detail"]["code"] == "MODULE_DISABLED"
+
+
+def test_conformia_can_run_without_grant_workflows(tmp_path: Path):
+    database = tmp_path / "conformia-only.sqlite3"
+    conn = connect(str(database)); migrate(conn); load(conn); conn.close()
+    client = TestClient(create_app(db_path=str(database), enabled_modules="conformia"))
+
+    configuration = client.get("/api/v1/modules").json()
+    assert configuration["integration"]["native"] is False
+    assert client.get("/api/v1/dashboard", headers=headers("user-functional-admin")).status_code == 404
+    assert client.get("/api/v1/data-processings", headers=headers("user-functional-admin")).status_code == 200
+    missing_privacy = client.post(
+        "/api/v1/applications", headers=headers("user-functional-admin"),
+        json={"code": "NO_PROFILE", "name": "Profilo mancante"},
+    )
+    assert missing_privacy.status_code == 422
+    created = client.post(
+        "/api/v1/applications", headers=headers("user-functional-admin"),
+        json={"code": "CONFORMIA_APP", "name": "Inventario privacy", "privacy": privacy_payload()},
+    )
+    assert created.status_code == 201
+    assert created.json()["privacy"]["processes_personal_data"] is True
+    processing = client.post(
+        "/api/v1/data-processings", headers=headers("user-functional-admin"),
+        json={
+            "code": "INDEPENDENT", "name": "Trattamento autonomo",
+            "description": "Trattamento documentato senza dipendenze dai grant.",
+            "operational_owner_user_id": "user-4", "register": register_payload(),
+        },
+    )
+    assert processing.status_code == 201
+    assert processing.json()["applications"] == []
+    assert processing.json()["roles"] == []
+    conn = connect(str(database))
+    assert conn.execute(
+        "SELECT count(*) FROM application_workflows WHERE application_id=?", (created.json()["id"],)
+    ).fetchone()[0] == 0
+    conn.close()

@@ -1,8 +1,28 @@
 # Trattamenti dati e autorizzazioni aggregate
 
+## Confine modulare: Conformia
+
+**Conformia** è il modulo dedicato agli adempimenti GDPR. Possiede trattamenti,
+schede privacy dei software e Registro art. 30; può essere installato da solo o
+come complemento nativo di GrantHub. Il catalogo software, le identità e l'audit
+sono servizi condivisi e costituiscono il punto di integrazione stabile.
+
+L'attivazione è definita a livello di installazione da `GRANTHUB_MODULES`:
+
+- `grants`: richieste e abilitazioni; nessuna informazione GDPR è obbligatoria;
+- `conformia`: governo privacy autonomo, senza esporre i workflow di grant;
+- `grants,conformia`: esperienza completa, inclusa la richiesta aggregata che
+  traduce un ruolo di trattamento nei ruoli applicativi configurati.
+
+Il database mantiene uno schema unico per consentire l'attivazione successiva di
+Conformia senza migrazioni distruttive. L'isolamento applicativo è garantito da
+feature gate sugli endpoint, validazione condizionale e navigazione derivata
+dalla configurazione pubblica dei moduli.
+
 ## Scopo del modello
 
-In GrantHub un `DataProcessing` e un bundle autorizzativo opzionale. Collega una
+In GrantHub un `DataProcessing` collega un bundle autorizzativo opzionale a una
+voce organizzativa del Registro delle attivita di trattamento. Collega una
 descrizione operativa, un responsabile operativo interno, eventuali delegati,
 uno o piu applicativi e ruoli di trattamento. Ogni ruolo di trattamento mappa
 uno o piu ruoli per ciascun applicativo incluso.
@@ -49,10 +69,15 @@ L'approvazione unica non prova la liceita del trattamento e non sostituisce base
 giuridica, informativa, consenso quando richiesto, contratto con responsabili,
 DPIA o misure di sicurezza adeguate.
 
-## Evoluzione verso la documentazione GDPR
+## Registro e scheda privacy del software
 
-La futura sezione documentale dovra estendere o collegare il bundle a un vero
-registro dei trattamenti, senza sovrapporre i due cicli di vita. Sono previsti:
+Ogni versione della configurazione di un software possiede una scheda privacy.
+La scheda indica se il software tratta dati personali e, in caso positivo,
+categorie di interessati e dati, destinatari, localizzazione, trasferimenti,
+conservazione, misure di sicurezza, fornitore e accordo ex articolo 28. Una
+modifica futura del software non altera la scheda usata dalle richieste storiche.
+
+La voce `ProcessingRegisterRecord`, una per `DataProcessing`, documenta:
 
 - titolare, contitolari, rappresentante, DPO e relativi contatti;
 - finalita e basi giuridiche, incluse le condizioni per categorie particolari;
@@ -63,9 +88,12 @@ registro dei trattamenti, senza sovrapporre i due cicli di vita. Sono previsti:
 - termini di cancellazione e conservazione;
 - misure tecniche e organizzative di sicurezza;
 - valutazione del rischio, DPIA e consultazione preventiva ove necessarie;
-- informative, esercizio dei diritti, incidenti e data breach;
-- versioni, approvazioni documentali, allegati e riesami periodici.
+- valutazione del rischio e stato/riferimento della DPIA;
+- versioni, data di istituzione, ultimo aggiornamento e riesame periodico.
 
-Il collegamento futuro consigliato e `AuthorizationBundle -> ProcessingRecord`,
-eventualmente molti-a-uno, mantenendo separati stato autorizzativo e stato di
-conformita documentale.
+Il Registro e ricercabile, esportabile in CSV e conserva snapshot immutabili a
+ogni aggiornamento. Le voci preesistenti prive di Registro sono evidenziate e
+possono essere completate dalla UI. I dati relativi a informative, esercizio dei
+diritti, incidenti/data breach, valutazioni dettagliate e allegati documentali
+restano un'estensione futura. Stato autorizzativo e stato documentale rimangono
+separati, anche se condividono il collegamento ai software.

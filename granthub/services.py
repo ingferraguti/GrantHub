@@ -93,8 +93,10 @@ def _require_permission(conn, user_id: str, permission: str, resource: dict | No
 
 
 class CatalogService:
-    def __init__(self, conn) -> None:
+    def __init__(self, conn, *, grants_enabled: bool = True, conformia_enabled: bool = True) -> None:
         self.conn = conn
+        self.grants_enabled = grants_enabled
+        self.conformia_enabled = conformia_enabled
 
     def list_applications(self, user_id: str, *, include_inactive: bool = False) -> list[dict]:
         _require_permission(self.conn, user_id, "application.read")
@@ -103,7 +105,8 @@ class CatalogService:
             f"""
             SELECT a.*,
               (SELECT count(*) FROM application_roles r WHERE r.application_id=a.id AND r.is_active=1) role_count,
-              (SELECT count(*) FROM application_form_fields f WHERE f.application_id=a.id AND f.is_active=1 AND f.configuration_version=a.configuration_version) field_count
+              (SELECT count(*) FROM application_form_fields f WHERE f.application_id=a.id AND f.is_active=1 AND f.configuration_version=a.configuration_version) field_count,
+              EXISTS(SELECT 1 FROM application_privacy_profiles pp WHERE pp.application_id=a.id AND pp.configuration_version=a.configuration_version) privacy_profile_complete
             FROM applications a {where} ORDER BY a.name
             """
         ).fetchall()
@@ -118,6 +121,8 @@ class CatalogService:
 
     def create_application(self, user_id: str, data: dict, *, correlation_id: str | None = None) -> dict:
         _require_permission(self.conn, user_id, "application.configure")
+        if self.conformia_enabled:
+            self._validate_privacy_profile(data.get("privacy"))
         code = data["code"].strip().upper()
         if self.conn.execute("SELECT 1 FROM applications WHERE code=?", (code,)).fetchone():
             raise ConflictError("Esiste già un applicativo con questo codice.")
@@ -151,14 +156,19 @@ class CatalogService:
             )
         for order, field in enumerate(data.get("fields", [])):
             self._insert_field(app_id, 1, order, field)
-        workflow = data.get("workflow") or self._default_workflow(data)
-        self._create_workflow(app_id, code, data["name"], 1, workflow)
+        if self.conformia_enabled:
+            self._insert_privacy_profile(app_id, 1, data["privacy"])
+        if self.grants_enabled:
+            workflow = data.get("workflow") or self._default_workflow(data)
+            self._create_workflow(app_id, code, data["name"], 1, workflow)
         functional_audit(self.conn, "APPLICATION_CREATED", "Application", app_id, actor_id=user_id, correlation_id=correlation_id)
         self.conn.commit()
         return self.get_application(user_id, app_id)
 
     def publish_configuration(self, user_id: str, application_id: str, data: dict, *, expected_version: int, correlation_id: str | None = None) -> dict:
         _require_permission(self.conn, user_id, "application.configure")
+        if self.conformia_enabled:
+            self._validate_privacy_profile(data.get("privacy"))
         current = self.conn.execute("SELECT * FROM applications WHERE id=?", (application_id,)).fetchone()
         if not current:
             raise NotFoundError("Applicativo non trovato.")
@@ -188,6 +198,8 @@ class CatalogService:
             raise ConflictError("Conflitto di versione.")
         for order, field in enumerate(data.get("fields", [])):
             self._insert_field(application_id, version, order, field)
+        if self.conformia_enabled:
+            self._insert_privacy_profile(application_id, version, data["privacy"])
         requested_roles = {role["code"].strip().upper(): role for role in data.get("roles", [])}
         if requested_roles:
             existing_roles = {row["code"]: row for row in self.conn.execute("SELECT * FROM application_roles WHERE application_id=?", (application_id,))}
@@ -203,9 +215,10 @@ class CatalogService:
             for code, role in existing_roles.items():
                 if code not in requested_roles:
                     self.conn.execute("UPDATE application_roles SET is_active=0 WHERE id=?", (role["id"],))
-        self.conn.execute("UPDATE application_workflows SET is_active=0, valid_to=? WHERE application_id=? AND is_active=1", (utcnow(), application_id))
-        merged = dict(current) | data
-        self._create_workflow(application_id, current["code"], data.get("name", current["name"]), version, data.get("workflow") or self._default_workflow(merged))
+        if self.grants_enabled:
+            self.conn.execute("UPDATE application_workflows SET is_active=0, valid_to=? WHERE application_id=? AND is_active=1", (utcnow(), application_id))
+            merged = dict(current) | data
+            self._create_workflow(application_id, current["code"], data.get("name", current["name"]), version, data.get("workflow") or self._default_workflow(merged))
         functional_audit(self.conn, "APPLICATION_CONFIGURATION_PUBLISHED", "Application", application_id, actor_id=user_id, correlation_id=correlation_id, metadata={"version": version})
         self.conn.commit()
         return self.get_application(user_id, application_id)
@@ -227,6 +240,47 @@ class CatalogService:
             visibility_rules_json=field.get("visibility", {}),
             data_source=field.get("data_source"),
             configuration_version=version,
+        )
+
+    @staticmethod
+    def _validate_privacy_profile(privacy: dict | None) -> None:
+        if privacy is None:
+            raise ValidationError("La scheda GDPR del software Ã¨ obbligatoria.")
+        if privacy.get("processes_personal_data"):
+            required = {
+                "data_subject_categories": "categorie di interessati",
+                "personal_data_categories": "categorie di dati personali",
+                "hosting_locations": "localizzazione dei dati",
+                "retention_policy": "politica di conservazione",
+                "security_measures": "misure di sicurezza",
+                "privacy_contact": "referente privacy",
+            }
+            missing = [label for key, label in required.items() if not privacy.get(key)]
+            if missing:
+                raise ValidationError("Completa la scheda GDPR: " + ", ".join(missing) + ".")
+        if privacy.get("transfers_outside_eea") and not privacy.get("transfer_countries"):
+            raise ValidationError("Indica i paesi destinatari del trasferimento extra SEE.")
+        if privacy.get("transfers_outside_eea") and not privacy.get("transfer_safeguards"):
+            raise ValidationError("Indica le garanzie per il trasferimento extra SEE.")
+        if privacy.get("supplier_role") in {"PROCESSOR", "SUB_PROCESSOR"} and not privacy.get("article_28_agreement_reference"):
+            raise ValidationError("Indica il riferimento all'atto ex articolo 28 per il fornitore.")
+
+    def _insert_privacy_profile(self, application_id: str, version: int, privacy: dict) -> None:
+        insert(
+            self.conn, "application_privacy_profiles", application_id=application_id, configuration_version=version,
+            processes_personal_data=int(bool(privacy.get("processes_personal_data"))),
+            data_subject_categories_json=privacy.get("data_subject_categories", []),
+            personal_data_categories_json=privacy.get("personal_data_categories", []),
+            special_category_data=int(bool(privacy.get("special_category_data"))),
+            criminal_offence_data=int(bool(privacy.get("criminal_offence_data"))),
+            recipient_categories_json=privacy.get("recipient_categories", []),
+            hosting_locations_json=privacy.get("hosting_locations", []),
+            transfers_outside_eea=int(bool(privacy.get("transfers_outside_eea"))),
+            transfer_countries_json=privacy.get("transfer_countries", []), transfer_safeguards=privacy.get("transfer_safeguards"),
+            retention_policy=privacy.get("retention_policy"), security_measures_json=privacy.get("security_measures", []),
+            supplier_name=privacy.get("supplier_name"), supplier_role=privacy.get("supplier_role") or "NONE",
+            article_28_agreement_reference=privacy.get("article_28_agreement_reference"), privacy_contact=privacy.get("privacy_contact"),
+            last_assessment_at=utcnow(),
         )
 
     def _create_workflow(self, application_id: str, code: str, name: str, version: int, steps: list[dict]) -> str:
@@ -270,21 +324,31 @@ class CatalogService:
         payload = dict(row)
         for key in ("requires_data_owner_validation", "requires_application_owner_validation", "requires_digital_signature", "allows_temporary_grants"):
             payload[key] = bool(payload.get(key))
+        if not self.conformia_enabled:
+            payload.pop("privacy_profile_complete", None)
         if not full:
             return payload
         app_id = row["id"]
         version = row["configuration_version"]
-        payload["roles"] = [dict(r) for r in self.conn.execute("SELECT * FROM application_roles WHERE application_id=? AND is_active=1 ORDER BY display_order,name", (app_id,))]
-        payload["fields"] = [self._field_payload(r) for r in self.conn.execute("SELECT * FROM application_form_fields WHERE application_id=? AND configuration_version=? AND is_active=1 ORDER BY display_order", (app_id, version))]
-        workflow = self.conn.execute(
-            """SELECT wt.* FROM workflow_templates wt JOIN application_workflows aw ON aw.workflow_template_id=wt.id
-               WHERE aw.application_id=? AND aw.is_active=1 ORDER BY wt.configuration_version DESC LIMIT 1""", (app_id,)
-        ).fetchone()
-        payload["workflow"] = None
-        if workflow:
-            wf = dict(workflow)
-            wf["steps"] = [self._workflow_step_payload(s) for s in self.conn.execute("SELECT * FROM workflow_step_definitions WHERE workflow_template_id=? ORDER BY step_order", (workflow["id"],))]
-            payload["workflow"] = wf
+        if self.grants_enabled:
+            payload["roles"] = [dict(r) for r in self.conn.execute("SELECT * FROM application_roles WHERE application_id=? AND is_active=1 ORDER BY display_order,name", (app_id,))]
+            payload["fields"] = [self._field_payload(r) for r in self.conn.execute("SELECT * FROM application_form_fields WHERE application_id=? AND configuration_version=? AND is_active=1 ORDER BY display_order", (app_id, version))]
+        if self.conformia_enabled:
+            privacy = self.conn.execute(
+                "SELECT * FROM application_privacy_profiles WHERE application_id=? AND configuration_version=?",
+                (app_id, version),
+            ).fetchone()
+            payload["privacy"] = self._privacy_payload(privacy) if privacy else None
+        if self.grants_enabled:
+            workflow = self.conn.execute(
+                """SELECT wt.* FROM workflow_templates wt JOIN application_workflows aw ON aw.workflow_template_id=wt.id
+                   WHERE aw.application_id=? AND aw.is_active=1 ORDER BY wt.configuration_version DESC LIMIT 1""", (app_id,)
+            ).fetchone()
+            payload["workflow"] = None
+            if workflow:
+                wf = dict(workflow)
+                wf["steps"] = [self._workflow_step_payload(s) for s in self.conn.execute("SELECT * FROM workflow_step_definitions WHERE workflow_template_id=? ORDER BY step_order", (workflow["id"],))]
+                payload["workflow"] = wf
         return payload
 
     @staticmethod
@@ -306,6 +370,22 @@ class CatalogService:
         result["configuration"] = json_value(result.pop("configuration_json"), {})
         return result
 
+    @staticmethod
+    def _privacy_payload(row) -> dict:
+        result = dict(row)
+        for key in ("processes_personal_data", "special_category_data", "criminal_offence_data", "transfers_outside_eea"):
+            result[key] = bool(result[key])
+        for source, target in (
+            ("data_subject_categories_json", "data_subject_categories"),
+            ("personal_data_categories_json", "personal_data_categories"),
+            ("recipient_categories_json", "recipient_categories"),
+            ("hosting_locations_json", "hosting_locations"),
+            ("transfer_countries_json", "transfer_countries"),
+            ("security_measures_json", "security_measures"),
+        ):
+            result[target] = json_value(result.pop(source), [])
+        return result
+
 
 class DataProcessingCatalogService:
     """Catalog of optional operational processing bundles.
@@ -314,8 +394,9 @@ class DataProcessingCatalogService:
     not represented as a complete GDPR Article 30 record of processing.
     """
 
-    def __init__(self, conn) -> None:
+    def __init__(self, conn, *, grants_enabled: bool = True) -> None:
         self.conn = conn
+        self.grants_enabled = grants_enabled
 
     def list(self, user_id: str, *, include_inactive: bool = False) -> list[dict]:
         _require_permission(self.conn, user_id, "data-processing.read")
@@ -323,7 +404,10 @@ class DataProcessingCatalogService:
         rows = self.conn.execute(
             f"""SELECT dp.*,COALESCE(u.display_name,u.username) operational_owner_name,
                        (SELECT count(*) FROM data_processing_applications dpa WHERE dpa.data_processing_id=dp.id) application_count,
-                       (SELECT count(*) FROM data_processing_roles dpr WHERE dpr.data_processing_id=dp.id AND dpr.is_active=1) role_count
+                       (SELECT count(*) FROM data_processing_roles dpr WHERE dpr.data_processing_id=dp.id AND dpr.is_active=1) role_count,
+                       (SELECT pr.id FROM processing_register_records pr WHERE pr.data_processing_id=dp.id) register_id,
+                       (SELECT pr.status FROM processing_register_records pr WHERE pr.data_processing_id=dp.id) register_status,
+                       (SELECT pr.record_number FROM processing_register_records pr WHERE pr.data_processing_id=dp.id) register_number
                 FROM data_processings dp JOIN users u ON u.id=dp.operational_owner_user_id
                 {where} ORDER BY dp.name"""
         ).fetchall()
@@ -364,6 +448,8 @@ class DataProcessingCatalogService:
             )]
             roles.append(item)
         payload["roles"] = roles
+        record = self.conn.execute("SELECT id,record_number,status,version,last_updated_at,next_review_at FROM processing_register_records WHERE data_processing_id=?", (processing_id,)).fetchone()
+        payload["register"] = dict(record) if record else None
         return payload
 
     def create(self, user_id: str, data: dict, *, correlation_id: str | None = None) -> dict:
@@ -378,7 +464,7 @@ class DataProcessingCatalogService:
         if not owner:
             raise ValidationError("Il responsabile operativo non Ã¨ valido.")
         application_ids = list(dict.fromkeys(data.get("application_ids") or []))
-        if not application_ids:
+        if self.grants_enabled and not application_ids:
             raise ValidationError("Il trattamento deve comprendere almeno un applicativo.")
         existing_apps = {r["id"] for r in self.conn.execute(
             f"SELECT id FROM applications WHERE status='ACTIVE' AND id IN ({','.join('?' for _ in application_ids)})", application_ids
@@ -386,7 +472,7 @@ class DataProcessingCatalogService:
         if existing_apps != set(application_ids):
             raise ValidationError("Uno o piÃ¹ applicativi non sono disponibili.")
         roles = data.get("roles") or []
-        if not roles:
+        if self.grants_enabled and not roles:
             raise ValidationError("Definisci almeno un ruolo nel trattamento.")
         processing_id = insert(
             self.conn, "data_processings", code=code, name=data["name"].strip(), description=description,
@@ -400,7 +486,7 @@ class DataProcessingCatalogService:
             if delegate_id != owner["id"]:
                 insert(self.conn, "data_processing_delegates", data_processing_id=processing_id, user_id=delegate_id, delegation_note="Delega autorizzativa interna")
         seen_codes = set()
-        for role_data in roles:
+        for role_data in roles if self.grants_enabled else []:
             role_code = role_data["code"].strip().upper()
             if role_code in seen_codes:
                 raise ValidationError("I codici dei ruoli di trattamento devono essere univoci.")
@@ -428,9 +514,210 @@ class DataProcessingCatalogService:
                         self.conn, "data_processing_role_application_roles", data_processing_role_id=processing_role_id,
                         application_id=application_id, application_role_id=application_role_id,
                     )
+        ProcessingRegisterService(self.conn).create_for_processing(
+            user_id, processing_id, data.get("register_record") or data.get("register"), correlation_id=correlation_id, commit=False
+        )
         functional_audit(self.conn, "DATA_PROCESSING_CREATED", "DataProcessing", processing_id, actor_id=user_id, correlation_id=correlation_id)
         self.conn.commit()
         return self.get(user_id, processing_id)
+
+
+class ProcessingRegisterService:
+    JSON_FIELDS = {
+        "joint_controllers": "joint_controllers_json",
+        "purposes": "purposes_json",
+        "legal_bases": "legal_bases_json",
+        "data_subject_categories": "data_subject_categories_json",
+        "personal_data_categories": "personal_data_categories_json",
+        "special_category_conditions": "special_category_conditions_json",
+        "recipient_categories": "recipient_categories_json",
+        "third_country_transfers": "third_country_transfers_json",
+        "security_measures": "security_measures_json",
+        "processing_categories": "processing_categories_json",
+    }
+
+    def __init__(self, conn) -> None:
+        self.conn = conn
+
+    def _can_read(self, user_id: str, processing_id: str) -> bool:
+        authz = AuthorizationService(self.conn)
+        if not authz.has_permission(user_id, "processing-register.read"):
+            return False
+        if authz.has_permission(user_id, "processing-register.export"):
+            return True
+        return bool(self.conn.execute(
+            "SELECT 1 FROM data_processings WHERE id=? AND operational_owner_user_id=?", (processing_id, user_id)
+        ).fetchone() or self.conn.execute(
+            "SELECT 1 FROM data_processing_delegates WHERE data_processing_id=? AND user_id=? AND status='ACTIVE'",
+            (processing_id, user_id),
+        ).fetchone())
+
+    def _can_configure(self, user_id: str, processing_id: str) -> bool:
+        authz = AuthorizationService(self.conn)
+        if not authz.has_permission(user_id, "processing-register.configure"):
+            return False
+        if authz.has_permission(user_id, "data-processing.configure"):
+            return True
+        return self._can_read(user_id, processing_id)
+
+    @staticmethod
+    def _validate(data: dict | None) -> None:
+        if not data:
+            raise ValidationError("La voce del Registro dei trattamenti Ã¨ obbligatoria.")
+        required_lists = {
+            "purposes": "finalitÃ ", "legal_bases": "basi giuridiche",
+            "data_subject_categories": "categorie di interessati",
+            "personal_data_categories": "categorie di dati personali",
+            "security_measures": "misure di sicurezza",
+        }
+        missing = [label for key, label in required_lists.items() if not data.get(key)]
+        required_text = {"controller_name": "titolare", "controller_contact": "contatto del titolare", "erasure_time_limits": "termini di cancellazione"}
+        missing.extend(label for key, label in required_text.items() if not str(data.get(key) or "").strip())
+        if missing:
+            raise ValidationError("Completa il Registro: " + ", ".join(missing) + ".")
+        if data.get("dpia_status") == "COMPLETED" and not data.get("dpia_reference"):
+            raise ValidationError("Indica il riferimento alla DPIA completata.")
+        if data.get("dpia_required") and data.get("dpia_status") == "NOT_REQUIRED":
+            raise ValidationError("Lo stato DPIA non Ã¨ coerente con l'obbligatorietÃ  indicata.")
+
+    def create_for_processing(self, user_id: str, processing_id: str, data: dict | None, *, correlation_id: str | None = None, commit: bool = True) -> dict:
+        if not self._can_configure(user_id, processing_id):
+            raise ForbiddenError("Non sei autorizzato a configurare il Registro dei trattamenti.")
+        self._validate(data)
+        if self.conn.execute("SELECT 1 FROM processing_register_records WHERE data_processing_id=?", (processing_id,)).fetchone():
+            raise ConflictError("Esiste giÃ  una voce di registro per il trattamento.")
+        count = self.conn.execute("SELECT count(*) FROM processing_register_records").fetchone()[0] + 1
+        record_id = insert(
+            self.conn, "processing_register_records", data_processing_id=processing_id,
+            record_number=f"ROPA-{datetime.now(UTC).year}-{count:04d}",
+            **self._columns(data),
+            published_at=utcnow() if data.get("status") == "PUBLISHED" else None,
+        )
+        record = self.conn.execute("SELECT * FROM processing_register_records WHERE id=?", (record_id,)).fetchone()
+        self._snapshot(record, user_id, "Prima istituzione della scheda")
+        functional_audit(self.conn, "PROCESSING_REGISTER_CREATED", "ProcessingRegisterRecord", record_id, actor_id=user_id, correlation_id=correlation_id)
+        if commit:
+            self.conn.commit()
+        return self._payload(record)
+
+    def list(self, user_id: str, *, status: str | None = None, query: str = "") -> list[dict]:
+        _require_permission(self.conn, user_id, "processing-register.read")
+        conditions, values = ["1=1"], []
+        if status:
+            conditions.append("pr.status=?"); values.append(status)
+        if query:
+            conditions.append("(pr.record_number LIKE ? OR dp.code LIKE ? OR dp.name LIKE ?)")
+            term = f"%{query}%"; values.extend([term, term, term])
+        rows = self.conn.execute(
+            f"""SELECT pr.*,dp.code processing_code,dp.name processing_name,dp.description,
+                       COALESCE(u.display_name,u.username) operational_owner_name,
+                       (SELECT count(*) FROM data_processing_applications dpa WHERE dpa.data_processing_id=dp.id) application_count
+                FROM processing_register_records pr JOIN data_processings dp ON dp.id=pr.data_processing_id
+                JOIN users u ON u.id=dp.operational_owner_user_id
+                WHERE {' AND '.join(conditions)} ORDER BY pr.record_number""", values
+        ).fetchall()
+        return [self._payload(row, summary=True) for row in rows if self._can_read(user_id, row["data_processing_id"])]
+
+    def get(self, user_id: str, record_id: str) -> dict:
+        row = self.conn.execute(
+            """SELECT pr.*,dp.code processing_code,dp.name processing_name,dp.description,
+                      COALESCE(u.display_name,u.username) operational_owner_name
+               FROM processing_register_records pr JOIN data_processings dp ON dp.id=pr.data_processing_id
+               JOIN users u ON u.id=dp.operational_owner_user_id WHERE pr.id=?""", (record_id,)
+        ).fetchone()
+        if not row:
+            raise NotFoundError("Voce del Registro non trovata.")
+        if not self._can_read(user_id, row["data_processing_id"]):
+            raise ForbiddenError("La voce del Registro non Ã¨ visibile.")
+        payload = self._payload(row)
+        applications = []
+        for application in self.conn.execute(
+            """SELECT a.id,a.code,a.name,a.description,a.criticality_level,a.provisioning_mode,a.configuration_version
+               FROM data_processing_applications dpa JOIN applications a ON a.id=dpa.application_id
+               WHERE dpa.data_processing_id=? ORDER BY dpa.display_order""", (row["data_processing_id"],)
+        ):
+            item = dict(application)
+            privacy = self.conn.execute(
+                "SELECT * FROM application_privacy_profiles WHERE application_id=? AND configuration_version=?",
+                (application["id"], application["configuration_version"]),
+            ).fetchone()
+            item["privacy"] = CatalogService._privacy_payload(privacy) if privacy else None
+            applications.append(item)
+        payload["applications"] = applications
+        payload["versions"] = [dict(r) for r in self.conn.execute(
+            "SELECT version,change_reason,changed_by_user_id,created_at FROM processing_register_versions WHERE processing_register_record_id=? ORDER BY version DESC",
+            (record_id,),
+        )]
+        return payload
+
+    def update(self, user_id: str, record_id: str, data: dict, *, correlation_id: str | None = None) -> dict:
+        current = self.conn.execute("SELECT * FROM processing_register_records WHERE id=?", (record_id,)).fetchone()
+        if not current:
+            raise NotFoundError("Voce del Registro non trovata.")
+        if not self._can_configure(user_id, current["data_processing_id"]):
+            raise ForbiddenError("Non sei autorizzato ad aggiornare la voce del Registro.")
+        self._validate(data)
+        expected = data["expected_version"]
+        if current["version"] != expected:
+            raise ConflictError("La voce del Registro Ã¨ stata aggiornata da un altro utente.")
+        columns = self._columns(data)
+        assignments = ",".join(f"{key}=?" for key in columns)
+        changed = self.conn.execute(
+            f"""UPDATE processing_register_records SET {assignments},version=version+1,last_updated_at=?,last_reviewed_at=?,
+                    published_at=CASE WHEN ?='PUBLISHED' THEN COALESCE(published_at,?) ELSE published_at END
+                WHERE id=? AND version=?""",
+            (*(json.dumps(value, sort_keys=True) if isinstance(value, (list, dict)) else value for value in columns.values()), utcnow(), utcnow(), data.get("status"), utcnow(), record_id, expected),
+        ).rowcount
+        if not changed:
+            raise ConflictError("Conflitto di versione nel Registro.")
+        updated = self.conn.execute("SELECT * FROM processing_register_records WHERE id=?", (record_id,)).fetchone()
+        self._snapshot(updated, user_id, data["change_reason"])
+        functional_audit(self.conn, "PROCESSING_REGISTER_UPDATED", "ProcessingRegisterRecord", record_id, actor_id=user_id, correlation_id=correlation_id, reason=data["change_reason"], metadata={"version": updated["version"]})
+        self.conn.commit()
+        return self.get(user_id, record_id)
+
+    def csv_export(self, user_id: str) -> str:
+        _require_permission(self.conn, user_id, "processing-register.export")
+        output = io.StringIO()
+        fields = ["record_number","processing_code","processing_name","status","record_role","controller_name","purposes","legal_bases","data_subject_categories","personal_data_categories","recipient_categories","third_country_transfers","erasure_time_limits","security_measures","risk_level","dpia_status","first_created_at","last_updated_at","next_review_at"]
+        writer = csv.DictWriter(output, fieldnames=fields); writer.writeheader()
+        for row in self.list(user_id):
+            writer.writerow({key: " | ".join(row.get(key, [])) if isinstance(row.get(key), list) else row.get(key) for key in fields})
+        functional_audit(self.conn, "PROCESSING_REGISTER_EXPORTED", "ProcessingRegister", "all", actor_id=user_id)
+        self.conn.commit()
+        return output.getvalue()
+
+    def _columns(self, data: dict) -> dict:
+        result = {
+            "record_role": data.get("record_role", "CONTROLLER"), "status": data.get("status", "DRAFT"),
+            "controller_name": data["controller_name"].strip(), "controller_contact": data["controller_contact"].strip(),
+            "representative_contact": data.get("representative_contact"), "dpo_contact": data.get("dpo_contact"),
+            "erasure_time_limits": data["erasure_time_limits"].strip(), "dpia_required": int(bool(data.get("dpia_required"))),
+            "dpia_status": data.get("dpia_status", "NOT_REQUIRED"), "dpia_reference": data.get("dpia_reference"),
+            "risk_level": data.get("risk_level", "MEDIUM"), "notes": data.get("notes"), "next_review_at": data.get("next_review_at"),
+        }
+        for source, target in self.JSON_FIELDS.items():
+            result[target] = data.get(source, [])
+        return result
+
+    def _snapshot(self, record, user_id: str, reason: str) -> None:
+        payload = self._payload(record)
+        insert(self.conn, "processing_register_versions", processing_register_record_id=record["id"], version=record["version"], snapshot_json=payload, changed_by_user_id=user_id, change_reason=reason)
+
+    def _payload(self, row, *, summary: bool = False) -> dict:
+        result = dict(row)
+        result["dpia_required"] = bool(result["dpia_required"])
+        for target in self.JSON_FIELDS:
+            source = self.JSON_FIELDS[target]
+            result[target] = json_value(result.pop(source), [])
+        if summary:
+            result["completeness"] = self._completeness(result)
+        return result
+
+    @staticmethod
+    def _completeness(record: dict) -> int:
+        fields = ["controller_name","controller_contact","purposes","legal_bases","data_subject_categories","personal_data_categories","erasure_time_limits","security_measures"]
+        return round(sum(bool(record.get(field)) for field in fields) / len(fields) * 100)
 
 
 @dataclass
@@ -448,9 +735,10 @@ class LifecycleAdapters:
 
 
 class LifecycleService:
-    def __init__(self, conn, adapters: LifecycleAdapters | None = None) -> None:
+    def __init__(self, conn, adapters: LifecycleAdapters | None = None, *, conformia_enabled: bool = True) -> None:
         self.conn = conn
         self.adapters = adapters or LifecycleAdapters()
+        self.conformia_enabled = conformia_enabled
 
     def employees(self, user_id: str, query: str = "") -> list[dict]:
         authz = AuthorizationService(self.conn)
@@ -1177,6 +1465,8 @@ class LifecycleService:
             app = self.conn.execute("SELECT * FROM applications WHERE id=?", (item["application_id"],)).fetchone()
             raw = CatalogService._default_workflow(dict(app))
             definitions = [{"step_type": x["type"], "step_order": n, "approver_rule": x.get("approver_rule"), "is_required": 1, "configuration_json": "{}"} for n, x in enumerate(raw, 1)]
+        if not self.conformia_enabled:
+            definitions = [definition for definition in definitions if definition["step_type"] != "DATA_PROCESSING_APPROVAL"]
         snapshot = [{"type": d["step_type"], "order": d["step_order"], "approver_rule": d["approver_rule"], "required": bool(d["is_required"])} for d in definitions]
         self.conn.execute("UPDATE access_request_items SET workflow_template_id=?,workflow_configuration_snapshot_json=?,status='PENDING_APPROVAL' WHERE id=?", (workflow["id"] if workflow else None, json.dumps(snapshot), item["id"]))
         for definition in definitions:

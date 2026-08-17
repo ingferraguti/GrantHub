@@ -2,6 +2,27 @@
 
 GrantHub è un prototipo di governo centralizzato delle abilitazioni applicative. Gestisce catalogo e form configurabili, richieste multi-applicativo, workflow approvativi, provisioning manuale/automatico simulato, grant effettivi, revoche, cessazioni, notifiche e audit append-only.
 
+Gli adempimenti GDPR costituiscono il modulo accessorio **Conformia**. I due
+moduli condividono nativamente identità, catalogo software e audit, ma possono
+essere attivati separatamente per installazione:
+
+```dotenv
+# Solo richieste e abilitazioni: nessun dato GDPR richiesto
+GRANTHUB_MODULES=grants
+
+# Conformia autonomo: inventario privacy, trattamenti e Registro art. 30
+GRANTHUB_MODULES=conformia
+
+# Esperienza integrata (valore predefinito)
+GRANTHUB_MODULES=grants,conformia
+```
+
+La configurazione effettiva è pubblicata da `GET /api/v1/modules`; gli endpoint
+di un modulo disattivato rispondono con `404 MODULE_DISABLED`. Con il solo modulo
+GrantHub la scheda privacy non viene né validata né salvata durante il censimento
+di un applicativo. Con entrambi i moduli attivi restano disponibili la scheda
+Conformia versionata e la richiesta integrata per trattamento.
+
 Tutti i dati dimostrativi sono sintetici e usano il dominio riservato `example.invalid`.
 
 ## Avvio rapido
@@ -45,9 +66,10 @@ richiesta autorizzativa; GrantHub crea due item applicativi, conserva lo snapsho
 della mappatura e, dopo una sola approvazione, avvia il provisioning specifico di
 ciascun applicativo.
 
-Questi oggetti sono bundle autorizzativi e non costituiscono da soli un registro
-dei trattamenti ai sensi del GDPR. Il disegno e la futura evoluzione documentale
-sono descritti in
+Ogni trattamento include ora una voce versionata del Registro art. 30, mentre
+ogni software censito possiede una scheda privacy legata alla versione della
+configurazione. Il bundle autorizzativo non prova da solo la liceita del
+trattamento e resta distinto dalla documentazione GDPR. Dettagli e limiti sono in
 [docs/architecture/data-processings-gdpr.md](docs/architecture/data-processings-gdpr.md).
 
 ## Verifiche
@@ -58,7 +80,10 @@ cd frontend
 npm run build
 ```
 
-I test backend coprono modello dati, autenticazione/RBAC/ABAC, configurazione versionata, approvazioni, restituzione per integrazione, firma simulata, provisioning manuale/automatico, revoche, job cessazioni e audit.
+I test backend coprono modello dati, autenticazione/RBAC/ABAC, configurazione e
+schede privacy versionate, Registro dei trattamenti, approvazioni, restituzione
+per integrazione, firma simulata, provisioning manuale/automatico, revoche, job
+cessazioni e audit.
 
 ## Architettura
 
