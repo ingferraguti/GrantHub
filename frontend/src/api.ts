@@ -18,12 +18,22 @@ export type ApplicationPrivacy = {
   transfer_safeguards?:string; retention_policy?:string; security_measures:string[];
   supplier_name?:string; supplier_role?:string; article_28_agreement_reference?:string; privacy_contact?:string
 }
+export type AccessProfile = {
+  id:string;application_group_id:string;code:string;name:string;description?:string;status:string;configuration_version:number;
+  group_code?:string;group_name?:string;
+  application_roles:Array<{application_id:string;application_code:string;application_name:string;application_role_id:string;application_role_code:string;application_role_name:string}>
+}
+export type ApplicationGroup = {
+  id:string;code:string;name:string;description?:string;status:string;configuration_version:number;owner_user_id?:string;owner_name?:string;
+  application_count?:number;profile_count?:number;applications?:Array<{id:string;code:string;name:string;provisioning_mode:string}>;profiles?:AccessProfile[]
+}
 export type DataProcessing = {
   id:string;code:string;name:string;description:string;status:string;configuration_version:number;
   operational_owner_user_id:string;operational_owner_name?:string;application_count?:number;role_count?:number;
   delegates?:Array<{user_id:string;display_name:string}>;
   applications?:Array<{id:string;code:string;name:string;provisioning_mode:string}>;
   roles?:Array<{id:string;code:string;name:string;description?:string;application_roles:Array<Record<string,string>>}>;
+  access_profiles?:AccessProfile[];profile_count?:number;
   register?:Pick<ProcessingRegister,'id'|'record_number'|'status'|'version'|'last_updated_at'|'next_review_at'>;
   register_id?:string;register_status?:string;register_number?:string
 }

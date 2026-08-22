@@ -325,6 +325,50 @@ def test_functional_admin_can_define_data_processing_mapping(prototype):
     assert created.json()["roles"][0]["application_roles"][0]["application_role_id"] == "role-dwh-read"
 
 
+def test_access_profile_is_granthub_owned_and_can_be_linked_to_conformia(prototype):
+    client, _ = prototype
+    group = client.post(
+        "/api/v1/application-groups", headers=headers("user-functional-admin"),
+        json={
+            "code": "REPORTING", "name": "Piattaforme reporting", "application_ids": ["app-dwh"],
+            "profiles": [{
+                "code": "READER", "name": "Lettore reporting",
+                "application_roles": [{"application_id": "app-dwh", "application_role_ids": ["role-dwh-read"]}],
+            }],
+        },
+    )
+    assert group.status_code == 201
+    profile_id = group.json()["profiles"][0]["id"]
+    processing = client.post(
+        "/api/v1/data-processings", headers=headers("user-functional-admin"),
+        json={
+            "code": "REPORTING_GDPR", "name": "Reporting del personale",
+            "description": "Trattamento Conformia collegato a un profilo GrantHub.",
+            "operational_owner_user_id": "user-4", "access_profile_ids": [profile_id],
+            "register": register_payload(),
+        },
+    )
+    assert processing.status_code == 201
+    assert processing.json()["access_profiles"][0]["id"] == profile_id
+    assert processing.json()["roles"] == []
+    request = client.post(
+        "/api/v1/data-processing-requests", headers=headers("user-1"),
+        json={
+            "data_processing_id": processing.json()["id"], "access_profile_id": profile_id,
+            "target_employee_id": "emp-1", "general_reason": "Reporting autorizzato",
+            "answers_by_application": {"app-dwh": {"reportPurpose": "Controllo direzionale"}}, "submit": True,
+        },
+    )
+    assert request.status_code == 201
+    assert request.json()["access_profile_snapshot"]["id"] == profile_id
+    approval = next(row for row in client.get("/api/v1/approvals", headers=headers("user-4")).json() if row["request_id"] == request.json()["id"])
+    approved = client.post(
+        f"/api/v1/approvals/{approval['id']}/decision", headers=headers("user-4"),
+        json={"decision": "APPROVE", "note": "Profilo coerente", "expected_item_version": approval["item_version"]},
+    )
+    assert approved.status_code == 200
+
+
 def test_processing_register_is_versioned_scoped_and_exportable(prototype):
     client, _ = prototype
     records = client.get("/api/v1/processing-register", headers=headers("user-functional-admin"))
@@ -404,6 +448,25 @@ def test_grants_only_installation_does_not_require_or_expose_gdpr_data(tmp_path:
     )}
     conn.close()
     assert "DATA_PROCESSING_APPROVAL" not in approval_types
+    groups = client.get("/api/v1/application-groups", headers=headers("user-1"))
+    assert groups.status_code == 200
+    profile_request = client.post(
+        "/api/v1/access-profile-requests", headers=headers("user-1"),
+        json={
+            "access_profile_id": "profile-customer-operator", "target_employee_id": "emp-1",
+            "general_reason": "Attività operativa sul gruppo applicativo",
+            "organization_unit_ids": ["ou-alpha-it"],
+            "answers_by_application": {
+                "app-erp": {"businessReason": "Gestione clienti", "highPrivilege": False},
+                "app-crm": {"region": "Italia Nord"},
+            },
+            "submit": True,
+        },
+    )
+    assert profile_request.status_code == 201
+    assert profile_request.json()["data_processing_id"] is None
+    assert profile_request.json()["access_profile_snapshot"]["code"] == "OPERATOR"
+    assert {item["application_id"] for item in profile_request.json()["items"]} == {"app-erp", "app-crm"}
     disabled = client.get("/api/v1/data-processings", headers=headers("user-functional-admin"))
     assert disabled.status_code == 404
     assert disabled.json()["detail"]["code"] == "MODULE_DISABLED"

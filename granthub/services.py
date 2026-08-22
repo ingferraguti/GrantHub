@@ -387,6 +387,118 @@ class CatalogService:
         return result
 
 
+class AccessProfileCatalogService:
+    """GrantHub-owned bundles of application roles, independent from GDPR."""
+
+    def __init__(self, conn) -> None:
+        self.conn = conn
+
+    def list_groups(self, user_id: str, *, include_inactive: bool = False) -> list[dict]:
+        _require_permission(self.conn, user_id, "access-profile.read")
+        where = "" if include_inactive else "WHERE g.status='ACTIVE'"
+        rows = self.conn.execute(
+            f"""SELECT g.*,COALESCE(u.display_name,u.username) owner_name,
+                       (SELECT count(*) FROM application_group_members m WHERE m.application_group_id=g.id) application_count,
+                       (SELECT count(*) FROM access_profiles p WHERE p.application_group_id=g.id AND p.status='ACTIVE') profile_count
+                FROM application_groups g LEFT JOIN users u ON u.id=g.owner_user_id
+                {where} ORDER BY g.name"""
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_group(self, user_id: str, group_id: str) -> dict:
+        _require_permission(self.conn, user_id, "access-profile.read")
+        group = self.conn.execute("SELECT * FROM application_groups WHERE id=?", (group_id,)).fetchone()
+        if not group:
+            raise NotFoundError("Gruppo applicativo non trovato.")
+        payload = dict(group)
+        payload["applications"] = [dict(row) for row in self.conn.execute(
+            """SELECT a.id,a.code,a.name,a.description,a.provisioning_mode,m.display_order
+               FROM application_group_members m JOIN applications a ON a.id=m.application_id
+               WHERE m.application_group_id=? ORDER BY m.display_order,a.name""", (group_id,)
+        )]
+        payload["profiles"] = [self._profile_payload(row) for row in self.conn.execute(
+            "SELECT * FROM access_profiles WHERE application_group_id=? AND status='ACTIVE' ORDER BY name", (group_id,)
+        )]
+        return payload
+
+    def get_profile(self, user_id: str, profile_id: str) -> dict:
+        _require_permission(self.conn, user_id, "access-profile.read")
+        row = self.conn.execute(
+            """SELECT p.*,g.code group_code,g.name group_name,g.status group_status
+               FROM access_profiles p JOIN application_groups g ON g.id=p.application_group_id WHERE p.id=?""",
+            (profile_id,),
+        ).fetchone()
+        if not row:
+            raise NotFoundError("Profilo abilitativo non trovato.")
+        return self._profile_payload(row)
+
+    def create_group(self, user_id: str, data: dict, *, correlation_id: str | None = None) -> dict:
+        _require_permission(self.conn, user_id, "access-profile.configure")
+        code = data["code"].strip().upper()
+        if self.conn.execute("SELECT 1 FROM application_groups WHERE code=?", (code,)).fetchone():
+            raise ConflictError("Esiste già un gruppo applicativo con questo codice.")
+        application_ids = list(dict.fromkeys(data.get("application_ids") or []))
+        if not application_ids:
+            raise ValidationError("Il gruppo deve comprendere almeno un applicativo.")
+        marks = ",".join("?" for _ in application_ids)
+        existing = {row["id"] for row in self.conn.execute(
+            f"SELECT id FROM applications WHERE status='ACTIVE' AND id IN ({marks})", application_ids
+        )}
+        if existing != set(application_ids):
+            raise ValidationError("Uno o più applicativi del gruppo non sono disponibili.")
+        profiles = data.get("profiles") or []
+        if not profiles:
+            raise ValidationError("Definisci almeno un profilo abilitativo.")
+        owner_id = data.get("owner_user_id")
+        if owner_id and not self.conn.execute("SELECT 1 FROM users WHERE id=? AND account_status='ACTIVE'", (owner_id,)).fetchone():
+            raise ValidationError("Il responsabile del gruppo non è valido.")
+        group_id = insert(
+            self.conn, "application_groups", code=code, name=data["name"].strip(),
+            description=data.get("description"), owner_user_id=owner_id, status=data.get("status", "ACTIVE"),
+        )
+        for order, application_id in enumerate(application_ids):
+            insert(self.conn, "application_group_members", application_group_id=group_id, application_id=application_id, display_order=order)
+        seen_codes = set()
+        for profile in profiles:
+            profile_code = profile["code"].strip().upper()
+            if profile_code in seen_codes:
+                raise ValidationError("I codici dei profili abilitativi devono essere univoci nel gruppo.")
+            seen_codes.add(profile_code)
+            profile_id = insert(
+                self.conn, "access_profiles", application_group_id=group_id, code=profile_code,
+                name=profile["name"].strip(), description=profile.get("description"),
+            )
+            mappings = profile.get("application_roles") or []
+            mapped_apps = {mapping["application_id"] for mapping in mappings if mapping.get("application_role_ids")}
+            if mapped_apps != set(application_ids):
+                raise ValidationError(f"Il profilo {profile['name']} deve indicare almeno un ruolo per ogni applicativo.")
+            for mapping in mappings:
+                application_id = mapping["application_id"]
+                for role_id in dict.fromkeys(mapping.get("application_role_ids") or []):
+                    if not self.conn.execute(
+                        "SELECT 1 FROM application_roles WHERE id=? AND application_id=? AND is_active=1", (role_id, application_id)
+                    ).fetchone():
+                        raise ValidationError("Il profilo contiene un ruolo applicativo non valido.")
+                    insert(
+                        self.conn, "access_profile_application_roles", access_profile_id=profile_id,
+                        application_id=application_id, application_role_id=role_id,
+                    )
+        functional_audit(self.conn, "APPLICATION_GROUP_CREATED", "ApplicationGroup", group_id, actor_id=user_id, correlation_id=correlation_id)
+        self.conn.commit()
+        return self.get_group(user_id, group_id)
+
+    def _profile_payload(self, row) -> dict:
+        payload = dict(row)
+        payload["application_roles"] = [dict(item) for item in self.conn.execute(
+            """SELECT m.application_id,a.code application_code,a.name application_name,
+                      ar.id application_role_id,ar.code application_role_code,ar.name application_role_name
+               FROM access_profile_application_roles m JOIN applications a ON a.id=m.application_id
+               JOIN application_roles ar ON ar.id=m.application_role_id
+               WHERE m.access_profile_id=? ORDER BY a.name,ar.name""", (row["id"],)
+        )]
+        return payload
+
+
 class DataProcessingCatalogService:
     """Catalog of optional operational processing bundles.
 
@@ -403,8 +515,16 @@ class DataProcessingCatalogService:
         where = "" if include_inactive else "WHERE dp.status='ACTIVE'"
         rows = self.conn.execute(
             f"""SELECT dp.*,COALESCE(u.display_name,u.username) operational_owner_name,
-                       (SELECT count(*) FROM data_processing_applications dpa WHERE dpa.data_processing_id=dp.id) application_count,
+                       (SELECT count(DISTINCT application_id) FROM (
+                          SELECT dpa.application_id FROM data_processing_applications dpa WHERE dpa.data_processing_id=dp.id
+                          UNION
+                          SELECT gm.application_id FROM data_processing_access_profiles dpp
+                          JOIN access_profiles xp ON xp.id=dpp.access_profile_id
+                          JOIN application_group_members gm ON gm.application_group_id=xp.application_group_id
+                          WHERE dpp.data_processing_id=dp.id
+                       )) application_count,
                        (SELECT count(*) FROM data_processing_roles dpr WHERE dpr.data_processing_id=dp.id AND dpr.is_active=1) role_count,
+                       (SELECT count(*) FROM data_processing_access_profiles dpp WHERE dpp.data_processing_id=dp.id) profile_count,
                        (SELECT pr.id FROM processing_register_records pr WHERE pr.data_processing_id=dp.id) register_id,
                        (SELECT pr.status FROM processing_register_records pr WHERE pr.data_processing_id=dp.id) register_status,
                        (SELECT pr.record_number FROM processing_register_records pr WHERE pr.data_processing_id=dp.id) register_number
@@ -448,6 +568,21 @@ class DataProcessingCatalogService:
             )]
             roles.append(item)
         payload["roles"] = roles
+        linked_profiles = self.conn.execute(
+            """SELECT p.*,g.code group_code,g.name group_name,dpp.display_order
+               FROM data_processing_access_profiles dpp JOIN access_profiles p ON p.id=dpp.access_profile_id
+               JOIN application_groups g ON g.id=p.application_group_id
+               WHERE dpp.data_processing_id=? AND p.status='ACTIVE' ORDER BY dpp.display_order,p.name""", (processing_id,)
+        ).fetchall()
+        payload["access_profiles"] = [AccessProfileCatalogService(self.conn)._profile_payload(profile) for profile in linked_profiles]
+        if linked_profiles:
+            payload["applications"] = [dict(row) for row in self.conn.execute(
+                """SELECT DISTINCT a.id,a.code,a.name,a.description,a.provisioning_mode,gm.display_order
+                   FROM data_processing_access_profiles dpp JOIN access_profiles p ON p.id=dpp.access_profile_id
+                   JOIN application_group_members gm ON gm.application_group_id=p.application_group_id
+                   JOIN applications a ON a.id=gm.application_id
+                   WHERE dpp.data_processing_id=? ORDER BY gm.display_order,a.name""", (processing_id,)
+            )]
         record = self.conn.execute("SELECT id,record_number,status,version,last_updated_at,next_review_at FROM processing_register_records WHERE data_processing_id=?", (processing_id,)).fetchone()
         payload["register"] = dict(record) if record else None
         return payload
@@ -464,15 +599,25 @@ class DataProcessingCatalogService:
         if not owner:
             raise ValidationError("Il responsabile operativo non Ã¨ valido.")
         application_ids = list(dict.fromkeys(data.get("application_ids") or []))
-        if self.grants_enabled and not application_ids:
-            raise ValidationError("Il trattamento deve comprendere almeno un applicativo.")
+        access_profile_ids = list(dict.fromkeys(data.get("access_profile_ids") or []))
+        if self.grants_enabled and not access_profile_ids and not application_ids:
+            raise ValidationError("Collega almeno un profilo abilitativo al trattamento.")
+        existing_profiles = set()
+        if access_profile_ids:
+            marks = ",".join("?" for _ in access_profile_ids)
+            existing_profiles = {row["id"] for row in self.conn.execute(
+                f"""SELECT p.id FROM access_profiles p JOIN application_groups g ON g.id=p.application_group_id
+                    WHERE p.status='ACTIVE' AND g.status='ACTIVE' AND p.id IN ({marks})""", access_profile_ids
+            )}
+            if existing_profiles != set(access_profile_ids):
+                raise ValidationError("Uno o più profili abilitativi non sono disponibili.")
         existing_apps = {r["id"] for r in self.conn.execute(
             f"SELECT id FROM applications WHERE status='ACTIVE' AND id IN ({','.join('?' for _ in application_ids)})", application_ids
         )}
         if existing_apps != set(application_ids):
             raise ValidationError("Uno o piÃ¹ applicativi non sono disponibili.")
         roles = data.get("roles") or []
-        if self.grants_enabled and not roles:
+        if self.grants_enabled and not access_profile_ids and not roles:
             raise ValidationError("Definisci almeno un ruolo nel trattamento.")
         processing_id = insert(
             self.conn, "data_processings", code=code, name=data["name"].strip(), description=description,
@@ -485,8 +630,10 @@ class DataProcessingCatalogService:
                 raise ValidationError("Uno o piÃ¹ delegati non sono validi.")
             if delegate_id != owner["id"]:
                 insert(self.conn, "data_processing_delegates", data_processing_id=processing_id, user_id=delegate_id, delegation_note="Delega autorizzativa interna")
+        for order, profile_id in enumerate(access_profile_ids):
+            insert(self.conn, "data_processing_access_profiles", data_processing_id=processing_id, access_profile_id=profile_id, display_order=order)
         seen_codes = set()
-        for role_data in roles if self.grants_enabled else []:
+        for role_data in roles if self.grants_enabled and not access_profile_ids else []:
             role_code = role_data["code"].strip().upper()
             if role_code in seen_codes:
                 raise ValidationError("I codici dei ruoli di trattamento devono essere univoci.")
@@ -611,7 +758,14 @@ class ProcessingRegisterService:
         rows = self.conn.execute(
             f"""SELECT pr.*,dp.code processing_code,dp.name processing_name,dp.description,
                        COALESCE(u.display_name,u.username) operational_owner_name,
-                       (SELECT count(*) FROM data_processing_applications dpa WHERE dpa.data_processing_id=dp.id) application_count
+                       (SELECT count(DISTINCT application_id) FROM (
+                          SELECT dpa.application_id FROM data_processing_applications dpa WHERE dpa.data_processing_id=dp.id
+                          UNION
+                          SELECT gm.application_id FROM data_processing_access_profiles dpp
+                          JOIN access_profiles xp ON xp.id=dpp.access_profile_id
+                          JOIN application_group_members gm ON gm.application_group_id=xp.application_group_id
+                          WHERE dpp.data_processing_id=dp.id
+                       )) application_count
                 FROM processing_register_records pr JOIN data_processings dp ON dp.id=pr.data_processing_id
                 JOIN users u ON u.id=dp.operational_owner_user_id
                 WHERE {' AND '.join(conditions)} ORDER BY pr.record_number""", values
@@ -632,9 +786,15 @@ class ProcessingRegisterService:
         payload = self._payload(row)
         applications = []
         for application in self.conn.execute(
-            """SELECT a.id,a.code,a.name,a.description,a.criticality_level,a.provisioning_mode,a.configuration_version
-               FROM data_processing_applications dpa JOIN applications a ON a.id=dpa.application_id
-               WHERE dpa.data_processing_id=? ORDER BY dpa.display_order""", (row["data_processing_id"],)
+            """SELECT DISTINCT a.id,a.code,a.name,a.description,a.criticality_level,a.provisioning_mode,a.configuration_version
+               FROM applications a WHERE a.id IN (
+                 SELECT dpa.application_id FROM data_processing_applications dpa WHERE dpa.data_processing_id=?
+                 UNION
+                 SELECT gm.application_id FROM data_processing_access_profiles dpp
+                 JOIN access_profiles p ON p.id=dpp.access_profile_id
+                 JOIN application_group_members gm ON gm.application_group_id=p.application_group_id
+                 WHERE dpp.data_processing_id=?
+               ) ORDER BY a.name""", (row["data_processing_id"], row["data_processing_id"])
         ):
             item = dict(application)
             privacy = self.conn.execute(
@@ -760,6 +920,10 @@ class LifecycleService:
         return [e for e in employees if e["id"] == user["employee_profile_id"]]
 
     def create_data_processing_request(self, user_id: str, data: dict, *, correlation_id: str | None = None) -> dict:
+        if data.get("access_profile_id"):
+            return self._create_profile_request(
+                user_id, data, data_processing_id=data["data_processing_id"], correlation_id=correlation_id
+            )
         user = self._user(user_id)
         target_id = data.get("target_employee_id") or user["employee_profile_id"]
         if not target_id:
@@ -846,6 +1010,107 @@ class LifecycleService:
             return self._submit_data_processing_request(user_id, request_id, expected_version=1, correlation_id=correlation_id)
         return self.request_detail(user_id, request_id, audit_read=False)
 
+    def create_access_profile_request(self, user_id: str, data: dict, *, correlation_id: str | None = None) -> dict:
+        return self._create_profile_request(user_id, data, correlation_id=correlation_id)
+
+    def _create_profile_request(self, user_id: str, data: dict, *, data_processing_id: str | None = None, correlation_id: str | None = None) -> dict:
+        user = self._user(user_id)
+        target_id = data.get("target_employee_id") or user["employee_profile_id"]
+        if not target_id:
+            raise ValidationError("Il profilo del destinatario non è disponibile.")
+        permission = "access-request.create.self" if target_id == user["employee_profile_id"] else "access-request.create.others"
+        _require_permission(self.conn, user_id, permission)
+        target = self.conn.execute("SELECT * FROM employee_profiles WHERE id=?", (target_id,)).fetchone()
+        if not target:
+            raise NotFoundError("Destinatario non trovato.")
+        if target_id != user["employee_profile_id"]:
+            resource = {
+                "id": target_id, "employee_profile_id": target_id, "manager_employee_id": target["manager_employee_id"],
+                "organization_unit_id": target["primary_organization_unit_id"], "company": target["company"],
+            }
+            authz = AuthorizationService(self.conn)
+            if not (authz.can(user_id, permission, resource | {"type": "EmployeeProfile"}) or authz.can(user_id, permission, resource | {"type": "OrganizationUnit"})):
+                raise ForbiddenError("Il destinatario non rientra nel tuo ambito di competenza.")
+        profile = self.conn.execute(
+            """SELECT p.*,g.code group_code,g.name group_name,g.configuration_version group_configuration_version
+               FROM access_profiles p JOIN application_groups g ON g.id=p.application_group_id
+               WHERE p.id=? AND p.status='ACTIVE' AND g.status='ACTIVE'""", (data["access_profile_id"],)
+        ).fetchone()
+        if not profile:
+            raise ValidationError("Il profilo abilitativo non è disponibile.")
+        processing = None
+        if data_processing_id:
+            processing = self.conn.execute("SELECT * FROM data_processings WHERE id=? AND status='ACTIVE'", (data_processing_id,)).fetchone()
+            linked = self.conn.execute(
+                "SELECT 1 FROM data_processing_access_profiles WHERE data_processing_id=? AND access_profile_id=?",
+                (data_processing_id, profile["id"]),
+            ).fetchone()
+            if not processing or not linked:
+                raise ValidationError("Il profilo abilitativo non è collegato al trattamento selezionato.")
+        mappings = self.conn.execute(
+            """SELECT gm.application_id,gm.display_order,m.application_role_id,a.code application_code,a.name application_name,
+                      a.configuration_version,ar.code role_code,ar.name role_name
+               FROM application_group_members gm JOIN applications a ON a.id=gm.application_id
+               JOIN access_profile_application_roles m ON m.application_id=gm.application_id AND m.access_profile_id=?
+               JOIN application_roles ar ON ar.id=m.application_role_id
+               WHERE gm.application_group_id=? AND a.status='ACTIVE' AND ar.is_active=1
+               ORDER BY gm.display_order,ar.display_order,ar.name""", (profile["id"], profile["application_group_id"])
+        ).fetchall()
+        application_ids = [row[0] for row in self.conn.execute(
+            "SELECT application_id FROM application_group_members WHERE application_group_id=? ORDER BY display_order",
+            (profile["application_group_id"],),
+        )]
+        if not application_ids or {row["application_id"] for row in mappings} != set(application_ids):
+            raise ValidationError("Il profilo abilitativo non dispone di una mappatura completa.")
+        mapping_snapshot = []
+        for application_id in application_ids:
+            rows = [dict(row) for row in mappings if row["application_id"] == application_id]
+            mapping_snapshot.append({
+                "application_id": application_id, "application_code": rows[0]["application_code"],
+                "application_name": rows[0]["application_name"],
+                "application_configuration_version": rows[0]["configuration_version"],
+                "roles": [{"id": row["application_role_id"], "code": row["role_code"], "name": row["role_name"]} for row in rows],
+            })
+        profile_snapshot = {
+            "id": profile["id"], "code": profile["code"], "name": profile["name"], "description": profile["description"],
+            "configuration_version": profile["configuration_version"],
+            "group": {"id": profile["application_group_id"], "code": profile["group_code"], "name": profile["group_name"]},
+            "application_mappings": mapping_snapshot,
+        }
+        processing_snapshot = None
+        if processing:
+            processing_snapshot = {
+                "id": processing["id"], "code": processing["code"], "name": processing["name"],
+                "description": processing["description"], "configuration_version": processing["configuration_version"],
+                "operational_owner_user_id": processing["operational_owner_user_id"], "access_profile": profile_snapshot,
+            }
+        request_id = new_uuid()
+        insert(
+            self.conn, "access_requests", id=request_id, request_number=self._next_request_number(), request_type="GRANT",
+            requester_user_id=user_id, target_employee_id=target_id, status="DRAFT", general_reason=data.get("general_reason"),
+            origin_channel="MANUAL", drafted_at=utcnow(), correlation_id=correlation_id,
+            access_profile_id=profile["id"], access_profile_snapshot_json=profile_snapshot,
+            data_processing_id=processing["id"] if processing else None, data_processing_snapshot_json=processing_snapshot,
+        )
+        common = {
+            "organization_unit_ids": data.get("organization_unit_ids") or [], "purpose_ids": data.get("purpose_ids") or [],
+            "specific_reason": data.get("general_reason"), "valid_from": data.get("valid_from"), "expires_at": data.get("expires_at"),
+        }
+        answers_by_application = data.get("answers_by_application") or {}
+        for application in mapping_snapshot:
+            self._create_request_item(request_id, common | {
+                "application_id": application["application_id"], "role_ids": [role["id"] for role in application["roles"]],
+                "answers": answers_by_application.get(application["application_id"], {}),
+            })
+        action = "DATA_PROCESSING_ACCESS_DRAFTED" if processing else "ACCESS_PROFILE_REQUEST_DRAFTED"
+        functional_audit(self.conn, action, "AccessRequest", request_id, actor_id=user_id, correlation_id=correlation_id)
+        self.conn.commit()
+        if data.get("submit", False):
+            if processing:
+                return self._submit_data_processing_request(user_id, request_id, expected_version=1, correlation_id=correlation_id)
+            return self.submit_request(user_id, request_id, expected_version=1, correlation_id=correlation_id)
+        return self.request_detail(user_id, request_id, audit_read=False)
+
     def _submit_data_processing_request(self, user_id: str, request_id: str, *, expected_version: int, correlation_id: str | None = None) -> dict:
         request = self._request(request_id)
         if request["requester_user_id"] != user_id or request["status"] != "DRAFT":
@@ -868,7 +1133,8 @@ class LifecycleService:
         )
         step_id = insert(
             self.conn, "data_processing_approval_steps", request_id=request_id, data_processing_id=request["data_processing_id"],
-            data_processing_role_id=request["data_processing_role_id"], expected_approver_user_id=processing["operational_owner_user_id"],
+            data_processing_role_id=request["data_processing_role_id"], access_profile_id=request["access_profile_id"],
+            expected_approver_user_id=processing["operational_owner_user_id"],
             assigned_at=utcnow(), configuration_version=processing["configuration_version"],
         )
         approvers = {processing["operational_owner_user_id"]} | {r[0] for r in self.conn.execute(
@@ -1005,6 +1271,7 @@ class LifecycleService:
             raise NotFoundError("Richiesta non trovata.")
         payload = dict(request)
         payload["data_processing_snapshot"] = json_value(payload.pop("data_processing_snapshot_json"), None)
+        payload["access_profile_snapshot"] = json_value(payload.pop("access_profile_snapshot_json"), None)
         processing_approval = self.conn.execute(
             "SELECT * FROM data_processing_approval_steps WHERE request_id=?", (request_id,)
         ).fetchone()
@@ -1536,7 +1803,7 @@ class LifecycleService:
         return insert(self.conn, "technical_executions", item_id=item_id, operation_type=operation, execution_mode="MANUAL", status="PENDING", attempt_number=attempt)
 
     def _finish_successful_execution(self, item_id: str, execution_id: str, *, executor_id: str | None = None, external_account_id: str | None = None) -> None:
-        item = self.conn.execute("SELECT i.*,r.request_type,r.target_employee_id,r.id request_id,r.data_processing_id,r.data_processing_role_id FROM access_request_items i JOIN access_requests r ON r.id=i.request_id WHERE i.id=?", (item_id,)).fetchone()
+        item = self.conn.execute("SELECT i.*,r.request_type,r.target_employee_id,r.id request_id,r.data_processing_id,r.data_processing_role_id,r.access_profile_id FROM access_request_items i JOIN access_requests r ON r.id=i.request_id WHERE i.id=?", (item_id,)).fetchone()
         if item["request_type"] == "REVOKE":
             rev = self.conn.execute("SELECT * FROM access_revocations WHERE revocation_item_id=?", (item_id,)).fetchone()
             self.conn.execute("UPDATE access_grants SET status='REVOKED',revoked_at=?,version=version+1 WHERE id=?", (utcnow(), rev["access_grant_id"]))
@@ -1553,7 +1820,7 @@ class LifecycleService:
                         self.conn, "access_grants", employee_profile_id=item["target_employee_id"], application_id=item["application_id"], role_id=role_id,
                         organization_unit_id=ou_id, purpose_id=purpose_id, originating_item_id=item_id, status="ACTIVE", activated_at=utcnow(),
                         expires_at=item["expires_at"], provisioning_mode=item["planned_execution_mode"], external_account_id=external_account_id,
-                        data_processing_id=item["data_processing_id"], data_processing_role_id=item["data_processing_role_id"],
+                        data_processing_id=item["data_processing_id"], data_processing_role_id=item["data_processing_role_id"], access_profile_id=item["access_profile_id"],
                     )
                     functional_audit(self.conn, "ACCESS_GRANT_ACTIVATED", "AccessGrant", grant_id, actor_id=executor_id)
                 except sqlite3.IntegrityError as exc:

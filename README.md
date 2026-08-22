@@ -23,6 +23,13 @@ GrantHub la scheda privacy non viene né validata né salvata durante il censime
 di un applicativo. Con entrambi i moduli attivi restano disponibili la scheda
 Conformia versionata e la richiesta integrata per trattamento.
 
+GrantHub conserva autonomamente due livelli aggregati: un **gruppo applicativo**
+riunisce più software e un **profilo abilitativo** associa a ciascuno i ruoli da
+concedere. Il profilo può essere richiesto anche in un'installazione GrantHub-only.
+Quando Conformia è attivo, uno o più profili possono essere collegati a un
+trattamento; Conformia aggiunge l'autorizzazione del responsabile del trattamento
+senza duplicare o possedere le mappature dei ruoli applicativi.
+
 Tutti i dati dimostrativi sono sintetici e usano il dominio riservato `example.invalid`.
 
 ## Avvio rapido
@@ -60,11 +67,12 @@ Il CRM dimostra il provisioning automatico; il Data Warehouse dimostra firma sim
 
 ## Trattamenti dati aggregati
 
-Il trattamento sintetico **Gestione operativa clienti** dimostra un ruolo di
-trattamento mappato sui ruoli READ di ERP e CRM. Il richiedente invia una sola
-richiesta autorizzativa; GrantHub crea due item applicativi, conserva lo snapshot
-della mappatura e, dopo una sola approvazione, avvia il provisioning specifico di
-ciascun applicativo.
+Il gruppo sintetico **Piattaforme clienti** contiene ERP e CRM; il profilo
+**Operatore clienti** mappa i rispettivi ruoli READ ed è richiedibile direttamente
+in GrantHub. Conformia collega lo stesso profilo al trattamento **Gestione
+operativa clienti**. La richiesta crea due item applicativi, conserva lo snapshot
+del profilo e, dopo l'autorizzazione del trattamento, avvia il provisioning
+specifico di ciascun applicativo.
 
 Ogni trattamento include ora una voce versionata del Registro art. 30, mentre
 ogni software censito possiede una scheda privacy legata alla versione della

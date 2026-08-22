@@ -9,23 +9,31 @@ sono servizi condivisi e costituiscono il punto di integrazione stabile.
 
 L'attivazione è definita a livello di installazione da `GRANTHUB_MODULES`:
 
-- `grants`: richieste e abilitazioni; nessuna informazione GDPR è obbligatoria;
+- `grants`: richieste, gruppi applicativi, profili abilitativi e abilitazioni;
+  nessuna informazione GDPR è obbligatoria;
 - `conformia`: governo privacy autonomo, senza esporre i workflow di grant;
-- `grants,conformia`: esperienza completa, inclusa la richiesta aggregata che
-  traduce un ruolo di trattamento nei ruoli applicativi configurati.
+- `grants,conformia`: esperienza completa; Conformia collega uno o più profili
+  GrantHub a un trattamento e abilita la richiesta aggregata.
 
 Il database mantiene uno schema unico per consentire l'attivazione successiva di
 Conformia senza migrazioni distruttive. L'isolamento applicativo è garantito da
 feature gate sugli endpoint, validazione condizionale e navigazione derivata
 dalla configurazione pubblica dei moduli.
 
-## Scopo del modello
+## Due livelli di dominio
 
-In GrantHub un `DataProcessing` collega un bundle autorizzativo opzionale a una
-voce organizzativa del Registro delle attivita di trattamento. Collega una
-descrizione operativa, un responsabile operativo interno, eventuali delegati,
-uno o piu applicativi e ruoli di trattamento. Ogni ruolo di trattamento mappa
-uno o piu ruoli per ciascun applicativo incluso.
+Il confine è esplicito e unidirezionale:
+
+1. GrantHub raggruppa gli applicativi in un `ApplicationGroup` e definisce uno o
+   più `AccessProfile`. Ogni profilo mappa i ruoli applicativi necessari ed è
+   richiedibile anche quando Conformia non è installato.
+2. Conformia definisce il `DataProcessing`, il Registro e le responsabilità
+   privacy. Un trattamento può collegare uno o più profili GrantHub tramite
+   `DataProcessingAccessProfile`, senza duplicarne le mappature.
+
+La dipendenza va quindi da Conformia verso il contratto pubblico dei profili
+GrantHub, mai dai profili verso il trattamento. Conformia disattivato non elimina
+la possibilità di richiedere un profilo multi-applicativo.
 
 Il modello non qualifica automaticamente il responsabile operativo come
 "titolare del trattamento" o "responsabile del trattamento" ai sensi del GDPR.
@@ -36,19 +44,20 @@ del trattamento in senso giuridico.
 
 ## Workflow autorizzativo
 
-1. Il richiedente seleziona trattamento, ruolo, destinatario e ambito comune.
-2. Il backend espande il ruolo di trattamento nelle mappature applicative
+1. Il richiedente seleziona trattamento, profilo abilitativo, destinatario e
+   ambito comune. In GrantHub-only può selezionare direttamente gruppo e profilo.
+2. Il backend espande il profilo nelle mappature applicative
    pubblicate e salva uno snapshot immutabile della configurazione.
 3. Viene creata una richiesta con un item per ogni applicativo.
 4. Un solo passo condiviso viene assegnato al responsabile operativo e ai
    delegati attivi.
 5. L'approvazione positiva sblocca tutti gli item; ciascun applicativo conserva
    la propria modalita di provisioning manuale, automatica o mista.
-6. Le abilitazioni effettive mantengono il collegamento al trattamento e al
-   ruolo di trattamento originari.
+6. Le abilitazioni effettive mantengono il collegamento al profilo e, quando
+   presente, al trattamento originario.
 
-Il bundle e valido solo se ogni ruolo di trattamento ha almeno una mappatura per
-ogni applicativo. Questo impedisce autorizzazioni parziali non dichiarate. Lo
+Il profilo è valido solo se contiene almeno una mappatura per ogni applicativo
+del gruppo. Questo impedisce autorizzazioni parziali non dichiarate. Lo
 snapshot evita modifiche retroattive alle richieste gia inviate.
 
 ## Presidi coerenti con il GDPR

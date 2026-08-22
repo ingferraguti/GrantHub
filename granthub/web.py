@@ -17,7 +17,7 @@ from granthub.db import connect, migrate
 from granthub.modules import CONFORMIA, GRANTS, ModuleRegistry
 from granthub.repository import insert, seed_security_catalog
 from granthub.security import AuthError, AuthorizationService, authenticate_bearer
-from granthub.services import CatalogService, DataProcessingCatalogService, DomainError, LifecycleAdapters, LifecycleService, ProcessingRegisterService, functional_audit
+from granthub.services import AccessProfileCatalogService, CatalogService, DataProcessingCatalogService, DomainError, LifecycleAdapters, LifecycleService, ProcessingRegisterService, functional_audit
 
 
 class RoleInput(BaseModel):
@@ -109,6 +109,23 @@ class DataProcessingRoleInput(BaseModel):
     application_roles: list[DataProcessingRoleMappingInput] = Field(default_factory=list)
 
 
+class AccessProfileInput(BaseModel):
+    code: str
+    name: str
+    description: str | None = None
+    application_roles: list[DataProcessingRoleMappingInput]
+
+
+class ApplicationGroupInput(BaseModel):
+    code: str
+    name: str
+    description: str | None = None
+    owner_user_id: str | None = None
+    application_ids: list[str]
+    profiles: list[AccessProfileInput]
+    status: str = "ACTIVE"
+
+
 class DataProcessingInput(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
     code: str
@@ -118,6 +135,7 @@ class DataProcessingInput(BaseModel):
     delegate_user_ids: list[str] = Field(default_factory=list)
     application_ids: list[str] = Field(default_factory=list)
     roles: list[DataProcessingRoleInput] = Field(default_factory=list)
+    access_profile_ids: list[str] = Field(default_factory=list)
     status: str = "ACTIVE"
     register_record: "ProcessingRegisterInput" = Field(alias="register")
 
@@ -162,7 +180,20 @@ DataProcessingInput.model_rebuild()
 
 class DataProcessingRequestInput(BaseModel):
     data_processing_id: str
-    data_processing_role_id: str
+    access_profile_id: str | None = None
+    data_processing_role_id: str | None = None
+    target_employee_id: str | None = None
+    general_reason: str | None = None
+    organization_unit_ids: list[str] = Field(default_factory=list)
+    purpose_ids: list[str] = Field(default_factory=list)
+    valid_from: str | None = None
+    expires_at: str | None = None
+    answers_by_application: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    submit: bool = False
+
+
+class AccessProfileRequestInput(BaseModel):
+    access_profile_id: str
     target_employee_id: str | None = None
     general_reason: str | None = None
     organization_unit_ids: list[str] = Field(default_factory=list)
@@ -328,6 +359,18 @@ def create_app(*, db_path: str | None = None, adapters: LifecycleAdapters | None
     def publish_application(application_id: str, payload: ApplicationInput, request: Request, expected_version: int = Query(..., ge=1), current=Depends(actor), conn=Depends(get_conn)):
         return CatalogService(conn, grants_enabled=modules.enabled(GRANTS), conformia_enabled=modules.enabled(CONFORMIA)).publish_configuration(current["id"], application_id, payload.model_dump(), expected_version=expected_version, correlation_id=request.state.correlation_id)
 
+    @app.get("/api/v1/application-groups", tags=["access-profiles"], dependencies=[Depends(grants_required)])
+    def application_groups(include_inactive: bool = False, current=Depends(actor), conn=Depends(get_conn)):
+        return AccessProfileCatalogService(conn).list_groups(current["id"], include_inactive=include_inactive)
+
+    @app.get("/api/v1/application-groups/{group_id}", tags=["access-profiles"], dependencies=[Depends(grants_required)])
+    def application_group(group_id: str, current=Depends(actor), conn=Depends(get_conn)):
+        return AccessProfileCatalogService(conn).get_group(current["id"], group_id)
+
+    @app.post("/api/v1/application-groups", status_code=201, tags=["access-profiles"], dependencies=[Depends(grants_required)])
+    def create_application_group(payload: ApplicationGroupInput, request: Request, current=Depends(actor), conn=Depends(get_conn)):
+        return AccessProfileCatalogService(conn).create_group(current["id"], payload.model_dump(), correlation_id=request.state.correlation_id)
+
     @app.get("/api/v1/data-processings", tags=["data-processings"], dependencies=[Depends(conformia_required)])
     def data_processings(include_inactive: bool = False, current=Depends(actor), conn=Depends(get_conn)):
         return DataProcessingCatalogService(conn, grants_enabled=modules.enabled(GRANTS)).list(current["id"], include_inactive=include_inactive)
@@ -387,6 +430,10 @@ def create_app(*, db_path: str | None = None, adapters: LifecycleAdapters | None
     @app.post("/api/v1/data-processing-requests", status_code=201, tags=["requests", "data-processings"], dependencies=[Depends(integration_required)])
     def create_data_processing_request(payload: DataProcessingRequestInput, request: Request, current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
         return svc.create_data_processing_request(current["id"], payload.model_dump(), correlation_id=request.state.correlation_id)
+
+    @app.post("/api/v1/access-profile-requests", status_code=201, tags=["requests", "access-profiles"], dependencies=[Depends(grants_required)])
+    def create_access_profile_request(payload: AccessProfileRequestInput, request: Request, current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
+        return svc.create_access_profile_request(current["id"], payload.model_dump(), correlation_id=request.state.correlation_id)
 
     @app.post("/api/v1/requests/{request_id}/submit", tags=["requests"], dependencies=[Depends(grants_required)])
     def submit_request(request_id: str, request: Request, expected_version: int = Query(..., ge=1), current=Depends(actor), svc: LifecycleService = Depends(lifecycle)):
